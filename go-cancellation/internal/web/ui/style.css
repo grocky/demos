@@ -100,3 +100,7 @@ code { font-family: ui-monospace, monospace; font-size: 0.85em; }
 @media (max-width: 720px) {
   main { grid-template-columns: 1fr; }
 }
+
+.gauges { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.75rem; margin: 0.5rem 0; }
+.gauges dt { color: var(--muted); }
+.gauges dd { margin: 0; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }

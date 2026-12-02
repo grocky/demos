@@ -30,6 +30,14 @@
       <h2 class="panel-heading">Running on Postgres</h2>
       <p class="description">Live from <code>pg_stat_activity</code>, every 250ms.</p>
       <ul id="activity" class="activity"><li class="none">nothing running</li></ul>
+
+      <h2 class="panel-heading">Server</h2>
+      <p class="description">Work nobody can cancel keeps goroutines and pool connections busy.</p>
+      <dl id="runtime" class="gauges">
+        <dt>goroutines</dt><dd id="goroutines">–</dd>
+        <dt>connections in use</dt><dd id="pool-in-use">–</dd>
+        <dt>waited for a connection</dt><dd id="pool-waits">–</dd>
+      </dl>
     </section>
 
     <section aria-label="Timeline">

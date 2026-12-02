@@ -185,6 +185,19 @@ async function showAfterHangUp(runId) {
   }
 }
 
+async function pollRuntime() {
+  try {
+    const resp = await fetch("/api/runtime");
+    if (!resp.ok) return;
+    const r = await resp.json();
+    $("goroutines").textContent = r.goroutines;
+    $("pool-in-use").textContent = `${r.pool.inUse} of ${r.pool.open} open`;
+    $("pool-waits").textContent = `${r.pool.waitCount} times, ${(r.pool.waitDuration / 1e9).toFixed(1)}s in all`;
+  } catch {
+    // The server may be restarting; try again on the next tick.
+  }
+}
+
 async function pollActivity() {
   try {
     const resp = await fetch("/api/db/activity");
@@ -192,7 +205,7 @@ async function pollActivity() {
     const items = queries.map((q) => {
       const li = document.createElement("li");
       li.className = "running";
-      li.textContent = `pid ${q.pid} · ${(q.running / 1e9).toFixed(1)}s · ${q.query.replace(/\s+/g, " ")}`;
+      li.textContent = `${q.step || "pid " + q.pid} · ${(q.running / 1e9).toFixed(1)}s · ${q.query.replace(/\s+/g, " ")}`;
       return li;
     });
     if (!items.length) {
@@ -242,3 +255,4 @@ $("start").addEventListener("click", startRun);
 $("cancel").addEventListener("click", () => controller && controller.abort());
 loadScenarios();
 setInterval(pollActivity, 250);
+setInterval(pollRuntime, 250);
