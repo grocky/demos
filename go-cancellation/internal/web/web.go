@@ -32,6 +32,9 @@ var ErrRequestTimeout = errors.New("request timeout")
 // X-Request-Deadline header.
 var ErrClientDeadline = errors.New("client deadline")
 
+// appCallTimeout is the timeout the http-app propagation modes put around the app call.
+const appCallTimeout = 5 * time.Second
+
 // DeadlineHeader carries the client's deadline for a run, as an RFC 3339 timestamp. Unlike a client hanging
 // up, a deadline does not cross the process boundary by itself: the client has to send it.
 const DeadlineHeader = "X-Request-Deadline"
@@ -232,9 +235,21 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		report report.Report
 		err    error
 	}
+	genCtx := ctx
+	switch knobs.ModeAt(scenario.BoundaryHTTPApp) {
+	case scenario.ModeNewRoot:
+		var cancel context.CancelFunc
+		genCtx, cancel = withTimeoutOnNewRoot(ctx)
+		defer cancel()
+	case scenario.ModeDerivedTimeout:
+		// Derived from ctx, the added timeout can only shorten what the caller allows, never extend it.
+		var cancel context.CancelFunc
+		genCtx, cancel = context.WithTimeout(ctx, appCallTimeout)
+		defer cancel()
+	}
 	done := make(chan outcome, 1)
 	go func() {
-		rep, err := s.gen.Generate(ctx, report.Request{RunID: runID, CustomerID: body.CustomerID, Knobs: knobs})
+		rep, err := s.gen.Generate(genCtx, report.Request{RunID: runID, CustomerID: body.CustomerID, Knobs: knobs})
 		done <- outcome{rep, err}
 	}()
 

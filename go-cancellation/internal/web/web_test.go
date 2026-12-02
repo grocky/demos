@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/report"
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/store"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 	"github.com/grocky/demos/go-cancellation/internal/web"
@@ -435,5 +436,38 @@ func TestRequestDeadlineHeaderCancelsTheRunWithItsCause(t *testing.T) {
 	}
 	if last.Type != "result" || !strings.HasPrefix(last.Cause, web.ErrClientDeadline.Error()) {
 		t.Errorf("result line = %+v, want a result whose cause is the client's deadline", last)
+	}
+}
+
+func TestTimeoutAroundTheAppCall(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		mode    scenario.Mode
+		wantErr error // how the generator's context ends; nil = it ran until released
+	}{
+		// A fresh root severs the chain: the 100ms request timeout never reaches the app.
+		{mode: scenario.ModeNewRoot, wantErr: nil},
+		// Derived from the request's context, the added timeout can only shorten it.
+		{mode: scenario.ModeDerivedTimeout, wantErr: context.DeadlineExceeded},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			time.AfterFunc(500*time.Millisecond, func() { close(release) })
+			srv, gen, _ := newTestServer(t, release)
+
+			body := `{"scenario": "happy-path", "knobs": {"requestTimeout": "100ms", "propagation": {"http-app": "` + string(tc.mode) + `"}}}`
+			resp, err := srv.Client().Post(srv.URL+"/api/runs", "application/json", strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("POST /api/runs error = %v", err)
+			}
+			defer resp.Body.Close()
+			io.Copy(io.Discard, resp.Body)
+
+			if err := <-gen.gotErr; !errors.Is(err, tc.wantErr) {
+				t.Errorf("with %s, the generator's context ended with %v, want %v", tc.mode, err, tc.wantErr)
+			}
+		})
 	}
 }
