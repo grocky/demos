@@ -3,6 +3,10 @@ package scenario_test
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -289,5 +293,74 @@ func TestScoreModeKnob(t *testing.T) {
 				t.Errorf("WithOverrides(%s).Scoring() = %q, want %q", tc.overrides, got.Scoring(), tc.want)
 			}
 		})
+	}
+}
+
+func TestPairs(t *testing.T) {
+	t.Parallel()
+	// Each mistake is paired with its fix, and each fix with a mistake it fixes.
+	want := map[string]string{
+		"client-abort":              "dropped-context",
+		"dropped-context":           "client-abort",
+		"non-context-api":           "client-abort",
+		"deadline-not-propagated":   "deadline-propagated",
+		"deadline-propagated":       "deadline-not-propagated",
+		"severed-chain":             "severed-chain-fixed",
+		"severed-chain-fixed":       "severed-chain",
+		"request-ctx-in-background": "happy-path",
+		"happy-path":                "request-ctx-in-background",
+		"uncancellable-step":        "cooperative-step",
+		"cooperative-step":          "uncancellable-step",
+		"abandon-uncancellable":     "cooperative-step",
+		"abandon-leak":              "abandon-uncancellable",
+	}
+	names := map[string]bool{}
+	for _, s := range scenario.Catalog() {
+		names[s.Name] = true
+	}
+	for _, s := range scenario.Catalog() {
+		if s.PairedWith != want[s.Name] {
+			t.Errorf("%s.PairedWith = %q, want %q", s.Name, s.PairedWith, want[s.Name])
+		}
+		if s.PairedWith != "" && !names[s.PairedWith] {
+			t.Errorf("%s is paired with %q, which is not in the catalog", s.Name, s.PairedWith)
+		}
+		// Comparing two runs means comparing their code: both sides of a pair show an excerpt.
+		if s.PairedWith != "" && (s.Code.File == "" || s.Code.Lines == "") {
+			t.Errorf("%s is paired but has no code excerpt", s.Name)
+		}
+	}
+}
+
+// TestCodeExcerptsMatchTheSource keeps the excerpts honest: every line of an excerpt must appear, in order,
+// in the file it names. Lines may be left out between them; an excerpt marks that with a "// ..." line.
+func TestCodeExcerptsMatchTheSource(t *testing.T) {
+	t.Parallel()
+	for _, s := range scenario.Catalog() {
+		if s.Code.File == "" {
+			continue
+		}
+		src, err := os.ReadFile(filepath.Join("..", "..", s.Code.File))
+		if err != nil {
+			t.Errorf("%s: reading its excerpt's file: %v", s.Name, err)
+			continue
+		}
+		var lines []string
+		for l := range strings.Lines(string(src)) {
+			lines = append(lines, strings.TrimSpace(l))
+		}
+		from := 0
+		for l := range strings.Lines(s.Code.Lines) {
+			l = strings.TrimSpace(l)
+			if l == "" || l == "// ..." {
+				continue
+			}
+			i := slices.Index(lines[from:], l)
+			if i < 0 {
+				t.Errorf("%s: excerpt line %q is not in %s (after line %d)", s.Name, l, s.Code.File, from)
+				break
+			}
+			from += i + 1
+		}
 	}
 }

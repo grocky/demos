@@ -247,6 +247,16 @@ type Scenario struct {
 	Description string      `json:"description"`
 	Knobs       Knobs       `json:"knobs"`
 	Expect      Expectation `json:"expect"`
+	// PairedWith names the scenario to compare this one with: a mistake's fix, or a mistake a fix fixes.
+	PairedWith string `json:"pairedWith,omitempty"`
+	// Code is the few lines of the demo's own code that make the difference.
+	Code CodeExcerpt `json:"code,omitzero"`
+}
+
+// CodeExcerpt quotes the demo's own code. A test checks that every line still appears, in order, in File.
+type CodeExcerpt struct {
+	File  string `json:"file"`  // relative to the module root
+	Lines string `json:"lines"` // "// ..." marks lines left out
 }
 
 var (
@@ -263,6 +273,8 @@ func Catalog() []Scenario {
 	return []Scenario{
 		{
 			Name:        "happy-path",
+			PairedWith:  "request-ctx-in-background",
+			Code:        CodeExcerpt{File: "internal/report/report.go", Lines: `bgCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), notifyTimeout)`},
 			Description: "Baseline: every step finishes quickly and nothing is cancelled.",
 			Knobs: Knobs{
 				Delays: map[Step]Duration{
@@ -275,7 +287,9 @@ func Catalog() []Scenario {
 			Expect: Expectation{Outcome: OutcomeReport, Done: allSteps, Saved: true, Notified: true},
 		},
 		{
-			Name: "client-abort",
+			Name:       "client-abort",
+			PairedWith: "dropped-context",
+			Code:       CodeExcerpt{File: "internal/store/store.go", Lines: `rows, err := db.QueryContext(ctx, tagged(step, query), args...)`},
 			Description: "The client gives up during the three parallel queries. Hanging up cancels the request " +
 				"context, the cancellation reaches all three queries, and Postgres stops them.",
 			Knobs: Knobs{
@@ -316,7 +330,9 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "deadline-not-propagated",
+			Name:       "deadline-not-propagated",
+			PairedWith: "deadline-propagated",
+			Code:       CodeExcerpt{File: "internal/client/client.go", Lines: `req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/runs", bytes.NewReader(body))`},
 			Description: "The client allows itself 1s, but keeps that to itself. At 1s it gives up by hanging " +
 				"up; the server stops only because it notices the closed connection, and all it learns is " +
 				"that the client went away. It cannot say why, nor tell the client anything. Compare " +
@@ -338,7 +354,13 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "deadline-propagated",
+			Name:       "deadline-propagated",
+			PairedWith: "deadline-not-propagated",
+			Code: CodeExcerpt{File: "internal/client/client.go", Lines: `req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/runs", bytes.NewReader(body))
+// ...
+if d, ok := ctx.Deadline(); ok && opts.PropagateDeadline {
+	req.Header.Set(web.DeadlineHeader, d.Add(-DeadlineMargin).Format(time.RFC3339Nano))
+}`},
 			Description: "The same 1s client timeout, sent to the server in X-Request-Deadline (500ms early, so " +
 				"the answer can travel back). The server's context now carries the client's deadline: it " +
 				"stops the queries itself, every layer records the client deadline as the cause, and the " +
@@ -385,7 +407,11 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "dropped-context",
+			Name:       "dropped-context",
+			PairedWith: "client-abort",
+			Code: CodeExcerpt{File: "internal/report/unpropagated.go", Lines: `func dropContext(ctx context.Context) context.Context {
+	return timeline.WithTagsOf(context.Background(), ctx)
+}`},
 			Description: "The mistake: the app hands the store context.Background() instead of ctx. The client " +
 				"gives up at 1s, but nothing can reach the orders query: it runs its full 5s on Postgres, " +
 				"holding a connection, and the app then saves a report nobody will read. The timeline flags " +
@@ -411,7 +437,11 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "non-context-api",
+			Name:       "non-context-api",
+			PairedWith: "client-abort",
+			Code: CodeExcerpt{File: "internal/store/unpropagated.go", Lines: `func (w withoutContext) QueryContext(_ context.Context, query string, args ...any) (*sql.Rows, error) {
+	return w.db.Query(query, args...)
+}`},
 			Description: "The same outcome as dropped-context, from code that looks right: every call passes ctx, " +
 				"but the store calls db.Query, not db.QueryContext, so the driver never sees it. A one-word " +
 				"difference that compiles and passes go vet; the noctx and contextcheck linters catch it.",
@@ -436,7 +466,9 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "severed-chain",
+			Name:       "severed-chain",
+			PairedWith: "severed-chain-fixed",
+			Code:       CodeExcerpt{File: "internal/web/unpropagated.go", Lines: `return context.WithTimeout(timeline.WithTagsOf(context.Background(), ctx), appCallTimeout)`},
 			Description: "The mistake: someone wrapped the app call in a 5s timeout on a fresh root, " +
 				"context.WithTimeout(context.Background(), 5s). The timeout works, so it looks right. But the " +
 				"client hangs up at 1s and the server's own 2s request timeout fires, and neither reaches the " +
@@ -461,7 +493,9 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "severed-chain-fixed",
+			Name:       "severed-chain-fixed",
+			PairedWith: "severed-chain",
+			Code:       CodeExcerpt{File: "internal/web/web.go", Lines: `genCtx, cancel = context.WithTimeout(ctx, appCallTimeout)`},
 			Description: "The fix for severed-chain: the same 5s timeout, derived from the request's context, " +
 				"context.WithTimeout(ctx, 5s). A derived timeout can only shorten its parent's, so the client " +
 				"hanging up at 1s still reaches every query.",
@@ -484,7 +518,9 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "request-ctx-in-background",
+			Name:       "request-ctx-in-background",
+			PairedWith: "happy-path",
+			Code:       CodeExcerpt{File: "internal/report/unpropagated.go", Lines: `return context.WithTimeout(ctx, notifyTimeout)`},
 			Description: "The opposite mistake: the run succeeds, then the app starts the customer notification " +
 				"in the background with the request's own context. The server cancels that context the moment " +
 				"the handler returns, so the notification is cancelled before it is sent. The fix, used by " +
@@ -507,7 +543,9 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "uncancellable-step",
+			Name:       "uncancellable-step",
+			PairedWith: "cooperative-step",
+			Code:       CodeExcerpt{File: "internal/report/unpropagated.go", Lines: `return s.scorer.Score(in)`},
 			Description: "Scoring calls a library with no context, and waits for it: 3s of CPU. The client hangs " +
 				"up at 1s, but the handler is stuck in Score until it returns at about 3.4s. Only then does the " +
 				"next step see the cancelled context and stop at once. Cancellation is late, not lost: one call " +
@@ -532,7 +570,22 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "abandon-uncancellable",
+			Name:       "abandon-uncancellable",
+			PairedWith: "cooperative-step",
+			Code: CodeExcerpt{File: "internal/report/score.go", Lines: `v, err = s.scoreAbandoning(ctx, in, make(chan int, 1))
+// ...
+go func() {
+	// ...
+	v := s.scorer.Score(in)
+	// ...
+	result <- v
+}()
+select {
+case v := <-result:
+	return v, nil
+case <-ctx.Done():
+	return 0, ctx.Err()
+}`},
 			Description: "The best you can do with a call you cannot cancel: run it in a goroutine and stop " +
 				"waiting when the context is done. The handler returns at 1s, but scoring is not stopped: the " +
 				"busy-scorers gauge stays up until it finishes, for nobody, at about 3.4s. The goroutine then " +
@@ -557,7 +610,9 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "abandon-leak",
+			Name:       "abandon-leak",
+			PairedWith: "abandon-uncancellable",
+			Code:       CodeExcerpt{File: "internal/report/unpropagated.go", Lines: `return s.scoreAbandoning(ctx, in, make(chan int))`},
 			Description: "abandon-uncancellable with an unbuffered result channel. When scoring finishes, nobody " +
 				"is left to receive its result, so the goroutine blocks on the send forever: the scoring " +
 				"goroutines gauge never comes back down, and each run adds one more.",
@@ -582,7 +637,9 @@ func Catalog() []Scenario {
 			},
 		},
 		{
-			Name: "cooperative-step",
+			Name:       "cooperative-step",
+			PairedWith: "uncancellable-step",
+			Code:       CodeExcerpt{File: "internal/report/score.go", Lines: `v, err = s.scorer.ScoreContext(ctx, in)`},
 			Description: "The fix, when you own the code: the same scoring written to check its context between " +
 				"10ms chunks of work. It stops within a chunk of the client hanging up at 1s, and nothing " +
 				"outlives the request.",
