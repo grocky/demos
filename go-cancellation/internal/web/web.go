@@ -282,7 +282,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 			// The run's goroutine belongs to this handler: wait for it, however long it takes to notice.
 			<-done
 			s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindFinished,
-				Message: "all work stopped after the client left"})
+				Message: "the app returned after the client left"})
 			return
 		}
 	}
