@@ -87,9 +87,20 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
+// DeadlineMargin is how much earlier than its own deadline the client asks the server to stop, so the
+// server's answer has time to travel back before the client gives up.
+const DeadlineMargin = 250 * time.Millisecond
+
+// RunOptions shape how a client starts a run.
+type RunOptions struct {
+	// PropagateDeadline sends ctx's deadline, less DeadlineMargin, to the server in web.DeadlineHeader. Without
+	// it the server never learns the client's deadline: it only notices the client hanging up.
+	PropagateDeadline bool
+}
+
 // Run starts a run and calls onLine for each line of its stream as it arrives. It returns the run ID once the
 // stream ends. If ctx ends first, Run hangs up and returns an error wrapping ctx.Err().
-func (c *Client) Run(ctx context.Context, start web.StartRunRequest, onLine func(web.RunLine)) (string, error) {
+func (c *Client) Run(ctx context.Context, start web.StartRunRequest, opts RunOptions, onLine func(web.RunLine)) (string, error) {
 	body, err := json.Marshal(start)
 	if err != nil {
 		return "", err
@@ -99,6 +110,9 @@ func (c *Client) Run(ctx context.Context, start web.StartRunRequest, onLine func
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if d, ok := ctx.Deadline(); ok && opts.PropagateDeadline {
+		req.Header.Set(web.DeadlineHeader, d.Add(-DeadlineMargin).Format(time.RFC3339Nano))
+	}
 
 	resp, err := c.http.Do(req)
 	if err != nil {

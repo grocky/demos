@@ -38,13 +38,21 @@ func TestScenarios(t *testing.T) {
 			if after := sc.Knobs.ClientCancelAfter.Std(); after > 0 {
 				time.AfterFunc(after, cancel)
 			}
+			if timeout := sc.Knobs.ClientTimeout.Std(); timeout > 0 {
+				var cancelTimeout context.CancelFunc
+				ctx, cancelTimeout = context.WithTimeout(ctx, timeout)
+				defer cancelTimeout()
+			}
 
 			var result *web.RunLine
-			runID, err := c.Run(ctx, web.StartRunRequest{Scenario: sc.Name}, func(l web.RunLine) {
+			opts := client.RunOptions{PropagateDeadline: sc.Knobs.PropagateDeadline}
+			runID, err := c.Run(ctx, web.StartRunRequest{Scenario: sc.Name}, opts, func(l web.RunLine) {
 				if l.Type == "result" {
 					result = &l
 				}
 			})
+			// Read now: a client timeout that has not fired yet will fire later, after the run is over.
+			hungUp := ctx.Err() != nil
 			if runID == "" {
 				t.Fatalf("Run(%s) did not start: %v", sc.Name, err)
 			}
@@ -54,12 +62,12 @@ func TestScenarios(t *testing.T) {
 				t.Fatalf("WaitForFinish(%s) error = %v", runID, err)
 			}
 
-			checkOutcome(t, sc.Expect, result, ctx.Err() != nil)
+			checkOutcome(t, sc.Expect, result, hungUp)
 			checkSteps(t, sc.Expect, events)
 			checkNoOrphanedWork(t, events)
 			checkNothingLeftRunning(t, st)
 			checkSaved(t, sc.Expect, st, runID)
-			checkAudited(t, st, runID, events, ctx.Err() != nil)
+			checkAudited(t, st, runID, events, hungUp)
 			checkCleanedUp(t, sc.Expect, events)
 		})
 	}

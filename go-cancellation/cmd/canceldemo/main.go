@@ -23,6 +23,7 @@ import (
 
 	"github.com/grocky/demos/go-cancellation/internal/client"
 	"github.com/grocky/demos/go-cancellation/internal/report"
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/store"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 	"github.com/grocky/demos/go-cancellation/internal/web"
@@ -147,21 +148,34 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	customer := fs.Int64("customer", 1, "customer ID to report on")
 	knobs := fs.String("knobs", "", `knob overrides as JSON, e.g. '{"delays": {"load-customer": "5s"}}'`)
 	cancelAfter := fs.Duration("cancel-after", 0, "cancel the run from the client after this long\n(default: the scenario's clientCancelAfter; 0 = never)")
+	timeout := fs.Duration("timeout", 0, "give up on the run after this long\n(default: the scenario's clientTimeout; 0 = wait)")
+	propagate := fs.Bool("propagate-deadline", false, "send the --timeout deadline to the server in "+web.DeadlineHeader+"\n(default: the scenario's propagateDeadline)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	c := client.New(*server, &http.Client{})
 
+	sk, err := scenarioKnobs(ctx, c, *name, *knobs)
+	if err != nil {
+		return err
+	}
 	if !flagSet(fs, "cancel-after") {
-		after, err := scenarioCancelAfter(ctx, c, *name, *knobs)
-		if err != nil {
-			return err
-		}
-		*cancelAfter = after
+		*cancelAfter = sk.ClientCancelAfter.Std()
+	}
+	if !flagSet(fs, "timeout") {
+		*timeout = sk.ClientTimeout.Std()
+	}
+	if !flagSet(fs, "propagate-deadline") {
+		*propagate = sk.PropagateDeadline
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	if *timeout > 0 {
+		var cancelTimeout context.CancelFunc
+		ctx, cancelTimeout = context.WithTimeoutCause(ctx, *timeout, fmt.Errorf("client gave up after its own %s timeout", *timeout))
+		defer cancelTimeout()
+	}
 	if *cancelAfter > 0 {
 		t := time.AfterFunc(*cancelAfter, func() {
 			cancel(fmt.Errorf("client gave up after %s", *cancelAfter))
@@ -177,7 +191,7 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	began := time.Now()
 	seen := 0
 	fmt.Fprintf(stdout, "%8s  %-6s  %-15s  %-9s  %s\n", "elapsed", "layer", "step", "what", "detail")
-	runID, err := c.Run(ctx, start, func(l web.RunLine) {
+	runID, err := c.Run(ctx, start, client.RunOptions{PropagateDeadline: *propagate}, func(l web.RunLine) {
 		switch {
 		case l.Type == "event":
 			seen++
@@ -198,6 +212,7 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			fmt.Fprintln(stdout)
 		}
 	})
+	// Read now: a timeout that has not fired yet will fire later, after the run is over.
 	if ctx.Err() == nil {
 		return err
 	}
@@ -226,24 +241,18 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	return nil
 }
 
-// scenarioCancelAfter returns when the named scenario, with knob overrides applied, says the client should
-// cancel.
-func scenarioCancelAfter(ctx context.Context, c *client.Client, name, overrides string) (time.Duration, error) {
+// scenarioKnobs returns the named scenario's knobs with overrides applied, for the ones the client acts on.
+func scenarioKnobs(ctx context.Context, c *client.Client, name, overrides string) (scenario.Knobs, error) {
 	scenarios, err := c.Scenarios(ctx)
 	if err != nil {
-		return 0, err
+		return scenario.Knobs{}, err
 	}
 	for _, s := range scenarios {
-		if s.Name != name {
-			continue
+		if s.Name == name {
+			return s.Knobs.WithOverrides(json.RawMessage(overrides))
 		}
-		k, err := s.Knobs.WithOverrides(json.RawMessage(overrides))
-		if err != nil {
-			return 0, err
-		}
-		return k.ClientCancelAfter.Std(), nil
 	}
-	return 0, fmt.Errorf("unknown scenario %q (see `canceldemo scenarios`)", name)
+	return scenario.Knobs{}, fmt.Errorf("unknown scenario %q (see `canceldemo scenarios`)", name)
 }
 
 func watchDB(ctx context.Context, args []string, stdout, stderr io.Writer) error {

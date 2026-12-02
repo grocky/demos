@@ -31,7 +31,7 @@ func TestRunDeliversEachLineAsItArrives(t *testing.T) {
 
 	var lines []web.RunLine
 	c := client.New(srv.URL, srv.Client())
-	runID, err := c.Run(t.Context(), web.StartRunRequest{Scenario: "happy-path"}, func(l web.RunLine) {
+	runID, err := c.Run(t.Context(), web.StartRunRequest{Scenario: "happy-path"}, client.RunOptions{}, func(l web.RunLine) {
 		lines = append(lines, l)
 	})
 	if err != nil {
@@ -55,7 +55,7 @@ func TestRunReportsServerRejections(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	_, err := client.New(srv.URL, srv.Client()).Run(t.Context(), web.StartRunRequest{Scenario: "nope"}, func(web.RunLine) {})
+	_, err := client.New(srv.URL, srv.Client()).Run(t.Context(), web.StartRunRequest{Scenario: "nope"}, client.RunOptions{}, func(web.RunLine) {})
 	if err == nil || !strings.Contains(err.Error(), "unknown scenario nope") {
 		t.Errorf("Run() error = %v, want the server's message", err)
 	}
@@ -73,7 +73,7 @@ func TestRunStopsWhenItsContextIsCancelled(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	_, err := client.New(srv.URL, srv.Client()).Run(ctx, web.StartRunRequest{Scenario: "happy-path"}, func(web.RunLine) {
+	_, err := client.New(srv.URL, srv.Client()).Run(ctx, web.StartRunRequest{Scenario: "happy-path"}, client.RunOptions{}, func(web.RunLine) {
 		cancel() // give up as soon as the first line arrives
 	})
 	if !errors.Is(err, context.Canceled) {
@@ -83,6 +83,46 @@ func TestRunStopsWhenItsContextIsCancelled(t *testing.T) {
 	case <-serverSawHangUp:
 	case <-time.After(2 * time.Second):
 		t.Errorf("server's request context was not cancelled within 2s of the client giving up")
+	}
+}
+
+func TestRunPropagatesItsDeadlineOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+	deadline := time.Now().Add(time.Minute).Round(time.Millisecond)
+	tests := []struct {
+		name      string
+		deadline  time.Time // zero = the context has none
+		propagate bool
+		want      string
+	}{
+		{name: "deadline kept to itself", deadline: deadline, propagate: false, want: ""},
+		{name: "deadline sent, a margin early so the answer can travel back", deadline: deadline, propagate: true,
+			want: deadline.Add(-client.DeadlineMargin).Format(time.RFC3339Nano)},
+		{name: "no deadline to send", propagate: true, want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got <- r.Header.Get(web.DeadlineHeader)
+			}))
+			t.Cleanup(srv.Close)
+
+			ctx := t.Context()
+			if !tc.deadline.IsZero() {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, tc.deadline)
+				defer cancel()
+			}
+			if _, err := client.New(srv.URL, srv.Client()).Run(ctx, web.StartRunRequest{Scenario: "happy-path"},
+				client.RunOptions{PropagateDeadline: tc.propagate}, func(web.RunLine) {}); err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if h := <-got; h != tc.want {
+				t.Errorf("server received %s %q, want %q", web.DeadlineHeader, h, tc.want)
+			}
+		})
 	}
 }
 

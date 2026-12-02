@@ -71,6 +71,12 @@ type Knobs struct {
 	// ClientCancelAfter is when the client (UI or CLI) cancels the run by hanging up. Zero means it never
 	// does. The client acts on it; the server ignores it, because a server cannot cancel on a client's behalf.
 	ClientCancelAfter Duration `json:"clientCancelAfter,omitempty"`
+	// ClientTimeout is how long the client waits for the run before it gives up and hangs up. Zero means it
+	// waits as long as it takes. Like ClientCancelAfter, only the client acts on it.
+	ClientTimeout Duration `json:"clientTimeout,omitempty"`
+	// PropagateDeadline makes the client send its deadline to the server, which then enforces it itself.
+	// Without it the server only finds out that the client hung up.
+	PropagateDeadline bool `json:"propagateDeadline,omitempty"`
 }
 
 // WithOverrides returns a copy of k with the knobs present in raw (a JSON object) replaced. Empty or null raw
@@ -189,6 +195,52 @@ func Catalog() []Scenario {
 				Done:      []Step{StepLoadCustomer},
 				Cancelled: fanOutSteps,
 				Cause:     "request timeout",
+				CleanedUp: true,
+			},
+		},
+		{
+			Name: "deadline-not-propagated",
+			Description: "The client allows itself 1s, but keeps that to itself. At 1s it gives up by hanging " +
+				"up; the server stops only because it notices the closed connection, and all it learns is " +
+				"that the client went away. It cannot say why, nor tell the client anything. Compare " +
+				"deadline-propagated.",
+			Knobs: Knobs{
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(5 * time.Second),
+					StepPayments:        Duration(5 * time.Second),
+					StepRecommendations: Duration(5 * time.Second),
+				},
+				ClientTimeout: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      []Step{StepLoadCustomer},
+				Cancelled: fanOutSteps,
+				CleanedUp: true,
+			},
+		},
+		{
+			Name: "deadline-propagated",
+			Description: "The same 1s client timeout, sent to the server in X-Request-Deadline (250ms early, so " +
+				"the answer can travel back). The server's context now carries the client's deadline: it " +
+				"stops the queries itself, every layer records the client deadline as the cause, and the " +
+				"client gets a proper answer instead of hanging up.",
+			Knobs: Knobs{
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(5 * time.Second),
+					StepPayments:        Duration(5 * time.Second),
+					StepRecommendations: Duration(5 * time.Second),
+				},
+				ClientTimeout:     Duration(1 * time.Second),
+				PropagateDeadline: true,
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeFailed,
+				Done:      []Step{StepLoadCustomer},
+				Cancelled: fanOutSteps,
+				Cause:     "client deadline",
 				CleanedUp: true,
 			},
 		},
