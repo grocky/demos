@@ -33,6 +33,9 @@ type Options struct {
 	// ApplicationName tags this store's connections in pg_stat_activity, and Activity reports only the
 	// queries carrying it. Defaults to "canceldemo".
 	ApplicationName string
+	// MaxOpenConns caps the connection pool. Zero means no cap. With a cap, queries nobody can cancel hold
+	// connections that other requests then wait for.
+	MaxOpenConns int
 }
 
 // Store reads and writes the demo's data.
@@ -62,6 +65,7 @@ func Open(ctx context.Context, databaseURL string, opts Options, hub *timeline.H
 	}
 
 	db := stdlib.OpenDB(*cfg)
+	db.SetMaxOpenConns(opts.MaxOpenConns)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("connecting to database: %w", err)

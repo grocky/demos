@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -410,5 +411,33 @@ func TestNotify(t *testing.T) {
 				t.Errorf("Notifications(%s) = %d, want %d", runID, sent, tc.wantSent)
 			}
 		})
+	}
+}
+
+func TestMaxOpenConnsMakesQueriesWaitForAConnection(t *testing.T) {
+	t.Parallel()
+	url := os.Getenv("CANCELDEMO_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("CANCELDEMO_TEST_DATABASE_URL not set; run `make test-integration`")
+	}
+	s, err := store.Open(t.Context(), url, store.Options{ApplicationName: "canceldemo-test-pool", MaxOpenConns: 1}, timeline.NewHub(10))
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if _, err := s.LoadCustomer(t.Context(), 1, report.Query{Delay: 200 * time.Millisecond}); err != nil {
+				t.Errorf("LoadCustomer() error = %v", err)
+			}
+		})
+	}
+	wg.Wait()
+
+	stats := s.PoolStats()
+	if stats.MaxOpenConnections != 1 || stats.WaitCount < 1 || stats.WaitDuration < 100*time.Millisecond {
+		t.Errorf("PoolStats() = %+v, want at most 1 connection, and the second query waiting about 200ms for it", stats)
 	}
 }

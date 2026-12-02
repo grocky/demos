@@ -89,6 +89,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	addr := fs.String("addr", "localhost:8080", "address to listen on")
 	dbURL := fs.String("db-url", envOr("CANCELDEMO_DATABASE_URL", defaultDatabaseURL), "Postgres URL")
 	drain := fs.Duration("drain-timeout", 5*time.Second, "on shutdown, how long runs in flight may finish before they are cancelled")
+	maxOpenConns := fs.Int("max-open-conns", 5, "cap on the database connection pool; 0 means no cap")
 	allowShutdown := fs.Bool("allow-shutdown", false, "accept POST /api/admin/shutdown from this machine, to shut down from the UI or CLI")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -96,7 +97,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 	hub := timeline.NewHub(100)
-	st, err := store.Open(ctx, *dbURL, store.Options{}, hub)
+	st, err := store.Open(ctx, *dbURL, store.Options{MaxOpenConns: *maxOpenConns}, hub)
 	if err != nil {
 		return err
 	}
