@@ -93,7 +93,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           web.NewServer(report.NewService(st, hub), hub, logger).Handler(),
+		Handler:           web.NewServer(report.NewService(st, hub), st, hub, logger).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	errc := make(chan error, 1)

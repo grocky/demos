@@ -13,6 +13,7 @@ import (
 
 	"github.com/grocky/demos/go-cancellation/internal/report"
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
+	"github.com/grocky/demos/go-cancellation/internal/store"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 )
 
@@ -22,6 +23,11 @@ var uiFiles embed.FS
 // Generator is what the HTTP layer needs from the app layer.
 type Generator interface {
 	Generate(ctx context.Context, req report.Request) (report.Report, error)
+}
+
+// ActivitySource reports the queries running on the database server right now.
+type ActivitySource interface {
+	Activity(ctx context.Context) ([]store.ActiveQuery, error)
 }
 
 // RunLine is one line of the newline-delimited JSON stream that POST /api/runs responds with: an event as it
@@ -43,14 +49,16 @@ type StartRunRequest struct {
 
 // Server serves the demo's UI and API.
 type Server struct {
-	gen    Generator
-	hub    *timeline.Hub
-	logger *slog.Logger
+	gen      Generator
+	activity ActivitySource
+	hub      *timeline.Hub
+	logger   *slog.Logger
 }
 
-// NewServer returns a Server that runs reports with gen and records their timelines in hub.
-func NewServer(gen Generator, hub *timeline.Hub, logger *slog.Logger) *Server {
-	return &Server{gen: gen, hub: hub, logger: logger}
+// NewServer returns a Server that runs reports with gen, shows database activity from activity, and records
+// run timelines in hub.
+func NewServer(gen Generator, activity ActivitySource, hub *timeline.Hub, logger *slog.Logger) *Server {
+	return &Server{gen: gen, activity: activity, hub: hub, logger: logger}
 }
 
 // Handler returns the server's routes.
@@ -62,14 +70,46 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /ui/", http.FileServerFS(uiFiles))
 	mux.HandleFunc("GET /api/scenarios", s.listScenarios)
 	mux.HandleFunc("POST /api/runs", s.startRun)
+	mux.HandleFunc("GET /api/runs/{id}/events", s.runEvents)
+	mux.HandleFunc("GET /api/db/activity", s.dbActivity)
 	return mux
 }
 
-func (s *Server) listScenarios(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(scenario.Catalog()); err != nil {
-		s.logger.Warn("writing scenarios", "err", err)
+// runEvents returns a run's whole timeline. After a client hangs up it can no longer read the stream, but the
+// server keeps recording what happens next; this is how the client finds out.
+func (s *Server) runEvents(w http.ResponseWriter, r *http.Request) {
+	run, ok := s.hub.Run(r.PathValue("id"))
+	if !ok {
+		http.Error(w, "no such run (it may have been evicted)", http.StatusNotFound)
+		return
 	}
+	events, _ := run.Since(0)
+	s.writeJSON(w, events)
+}
+
+// dbActivity reports the demo's queries running on the Postgres server, straight from pg_stat_activity.
+func (s *Server) dbActivity(w http.ResponseWriter, r *http.Request) {
+	queries, err := s.activity.Activity(r.Context())
+	if err != nil {
+		s.logger.Warn("reading database activity", "err", err)
+		http.Error(w, "database activity unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if queries == nil {
+		queries = []store.ActiveQuery{}
+	}
+	s.writeJSON(w, queries)
+}
+
+func (s *Server) writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		s.logger.Warn("writing response", "err", err)
+	}
+}
+
+func (s *Server) listScenarios(w http.ResponseWriter, _ *http.Request) {
+	s.writeJSON(w, scenario.Catalog())
 }
 
 // startRun runs a scenario and streams its timeline back as it happens. Because the work and its events

@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/report"
+	"github.com/grocky/demos/go-cancellation/internal/store"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 	"github.com/grocky/demos/go-cancellation/internal/web"
 )
@@ -43,11 +45,24 @@ func (f *fakeGenerator) Generate(ctx context.Context, req report.Request) (repor
 	return report.Report{Customer: report.Customer{ID: req.CustomerID, Name: "Ada Lovelace"}}, nil
 }
 
+// fakeActivity stands in for the store's view of pg_stat_activity.
+type fakeActivity struct {
+	queries []store.ActiveQuery
+	err     error
+}
+
+func (f fakeActivity) Activity(context.Context) ([]store.ActiveQuery, error) { return f.queries, f.err }
+
 func newTestServer(t *testing.T, release chan struct{}) (*httptest.Server, *fakeGenerator, *timeline.Hub) {
+	t.Helper()
+	return newTestServerWithActivity(t, release, fakeActivity{})
+}
+
+func newTestServerWithActivity(t *testing.T, release chan struct{}, activity fakeActivity) (*httptest.Server, *fakeGenerator, *timeline.Hub) {
 	t.Helper()
 	hub := timeline.NewHub(10)
 	gen := &fakeGenerator{hub: hub, release: release, gotReq: make(chan report.Request, 1), gotErr: make(chan error, 1)}
-	srv := httptest.NewServer(web.NewServer(gen, hub, slog.New(slog.DiscardHandler)).Handler())
+	srv := httptest.NewServer(web.NewServer(gen, activity, hub, slog.New(slog.DiscardHandler)).Handler())
 	t.Cleanup(srv.Close)
 	return srv, gen, hub
 }
@@ -214,4 +229,89 @@ func waitFor(t *testing.T, cond func() bool, what string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Errorf("timed out waiting for %s", what)
+}
+
+func TestRunEventsReturnsTheWholeTimeline(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := newTestServer(t, nil)
+
+	resp, err := srv.Client().Post(srv.URL+"/api/runs", "application/json", strings.NewReader(`{"scenario": "happy-path"}`))
+	if err != nil {
+		t.Fatalf("POST /api/runs error = %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	runID := resp.Header.Get("X-Run-Id")
+
+	tests := []struct {
+		name       string
+		id         string
+		wantStatus int
+		wantEvents int
+	}{
+		// http start, app start, http done
+		{name: "known run", id: runID, wantStatus: http.StatusOK, wantEvents: 3},
+		{name: "unknown run", id: "no-such-run", wantStatus: http.StatusNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := srv.Client().Get(srv.URL + "/api/runs/" + tc.id + "/events")
+			if err != nil {
+				t.Fatalf("GET events error = %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("GET /api/runs/%s/events = %d, want %d", tc.id, resp.StatusCode, tc.wantStatus)
+			}
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+			var events []timeline.Event
+			if err := json.NewDecoder(resp.Body).Decode(&events); err != nil {
+				t.Fatalf("decoding events: %v", err)
+			}
+			if len(events) != tc.wantEvents {
+				t.Errorf("GET /api/runs/%s/events returned %d events, want %d: %+v", tc.id, len(events), tc.wantEvents, events)
+			}
+		})
+	}
+}
+
+func TestDBActivity(t *testing.T) {
+	t.Parallel()
+	running := []store.ActiveQuery{{PID: 42, Query: "SELECT pg_sleep(10)", Running: 1500 * time.Millisecond}}
+	tests := []struct {
+		name       string
+		activity   fakeActivity
+		wantStatus int
+		want       []store.ActiveQuery
+	}{
+		{name: "running queries", activity: fakeActivity{queries: running}, wantStatus: http.StatusOK, want: running},
+		{name: "nothing running is an empty list", activity: fakeActivity{}, wantStatus: http.StatusOK, want: []store.ActiveQuery{}},
+		{name: "database unavailable", activity: fakeActivity{err: errors.New("connection refused")}, wantStatus: http.StatusServiceUnavailable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, _, _ := newTestServerWithActivity(t, nil, tc.activity)
+			resp, err := srv.Client().Get(srv.URL + "/api/db/activity")
+			if err != nil {
+				t.Fatalf("GET /api/db/activity error = %v", err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("GET /api/db/activity = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+			var got []store.ActiveQuery
+			if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+				t.Fatalf("decoding activity: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("GET /api/db/activity = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
 }
