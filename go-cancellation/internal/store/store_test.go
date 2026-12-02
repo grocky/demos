@@ -189,3 +189,32 @@ func waitUntilIdle(t *testing.T, s *store.Store) {
 	}
 	t.Errorf("queries still running on the server 5s after the test")
 }
+
+func TestInjectedFailureIsRaisedByThePostgresServer(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-fail")
+	q := report.Query{Delay: 200 * time.Millisecond, Fail: true}
+
+	tests := []struct {
+		step string
+		call func(ctx context.Context) error
+	}{
+		{step: "load-customer", call: func(ctx context.Context) error { _, err := s.LoadCustomer(ctx, 1, q); return err }},
+		{step: "orders", call: func(ctx context.Context) error { _, err := s.Orders(ctx, 1, q); return err }},
+		{step: "payments", call: func(ctx context.Context) error { _, err := s.Payments(ctx, 1, q); return err }},
+		{step: "recommendations", call: func(ctx context.Context) error { _, err := s.Recommendations(ctx, 1, q); return err }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.step, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			err := tc.call(t.Context())
+			if err == nil || !strings.Contains(err.Error(), "injected failure in "+tc.step) || !strings.Contains(err.Error(), "SQLSTATE") {
+				t.Errorf("%s with Fail: error = %v, want Postgres's error naming the step", tc.step, err)
+			}
+			if took := time.Since(start); took < q.Delay {
+				t.Errorf("%s with Fail returned after %v, want after the %v delay", tc.step, took, q.Delay)
+			}
+		})
+	}
+}

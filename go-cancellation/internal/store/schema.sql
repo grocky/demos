@@ -1,6 +1,13 @@
 -- Demo data for the context cancellation demo. Postgres applies this on the container's first start; after
 -- changing it, recreate the database with `make db-down db-up`.
 
+-- Raises an error on the server, so a scenario can make a query fail with a real Postgres error.
+CREATE FUNCTION canceldemo_fail(message TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION '%', message;
+END
+$$;
+
 CREATE TABLE customers (
     id   BIGINT PRIMARY KEY,
     name TEXT NOT NULL
