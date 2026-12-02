@@ -5,12 +5,14 @@ package web
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	goruntime "runtime"
 	"sync"
 	"time"
 
@@ -39,9 +41,27 @@ type Generator interface {
 	Generate(ctx context.Context, req report.Request) (report.Report, error)
 }
 
-// ActivitySource reports the queries running on the database server right now.
+// ActivitySource reports what the database is doing right now: the queries running on the server, and the
+// state of the connection pool.
 type ActivitySource interface {
 	Activity(ctx context.Context) ([]store.ActiveQuery, error)
+	PoolStats() sql.DBStats
+}
+
+// Runtime is what GET /api/runtime reports: the gauges that show work outliving its caller.
+type Runtime struct {
+	Goroutines int       `json:"goroutines"`
+	Pool       PoolStats `json:"pool"`
+}
+
+// PoolStats is the state of the database connection pool. Queries nobody can cancel hold connections, and
+// healthy runs then wait for one.
+type PoolStats struct {
+	Open         int           `json:"open"`
+	InUse        int           `json:"inUse"`
+	Idle         int           `json:"idle"`
+	WaitCount    int64         `json:"waitCount"`
+	WaitDuration time.Duration `json:"waitDuration"`
 }
 
 // RunLine is one line of the newline-delimited JSON stream that POST /api/runs responds with: an event as it
@@ -89,6 +109,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runs", s.startRun)
 	mux.HandleFunc("GET /api/runs/{id}/events", s.runEvents)
 	mux.HandleFunc("GET /api/db/activity", s.dbActivity)
+	mux.HandleFunc("GET /api/runtime", s.runtime)
 	return mux
 }
 
@@ -116,6 +137,15 @@ func (s *Server) dbActivity(w http.ResponseWriter, r *http.Request) {
 		queries = []store.ActiveQuery{}
 	}
 	s.writeJSON(w, queries)
+}
+
+func (s *Server) runtime(w http.ResponseWriter, _ *http.Request) {
+	p := s.activity.PoolStats()
+	s.writeJSON(w, Runtime{
+		Goroutines: goruntime.NumGoroutine(),
+		Pool: PoolStats{Open: p.OpenConnections, InUse: p.InUse, Idle: p.Idle,
+			WaitCount: p.WaitCount, WaitDuration: p.WaitDuration},
+	})
 }
 
 func (s *Server) writeJSON(w http.ResponseWriter, v any) {

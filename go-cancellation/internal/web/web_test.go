@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -45,13 +46,16 @@ func (f *fakeGenerator) Generate(ctx context.Context, req report.Request) (repor
 	return report.Report{Customer: report.Customer{ID: req.CustomerID, Name: "Ada Lovelace"}}, nil
 }
 
-// fakeActivity stands in for the store's view of pg_stat_activity.
+// fakeActivity stands in for the store's view of pg_stat_activity and of its connection pool.
 type fakeActivity struct {
 	queries []store.ActiveQuery
 	err     error
+	pool    sql.DBStats
 }
 
 func (f fakeActivity) Activity(context.Context) ([]store.ActiveQuery, error) { return f.queries, f.err }
+
+func (f fakeActivity) PoolStats() sql.DBStats { return f.pool }
 
 func newTestServer(t *testing.T, release chan struct{}) (*httptest.Server, *fakeGenerator, *timeline.Hub) {
 	t.Helper()
@@ -317,6 +321,26 @@ func TestDBActivity(t *testing.T) {
 				t.Errorf("GET /api/db/activity = %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRuntimeReportsGoroutinesAndThePool(t *testing.T) {
+	t.Parallel()
+	pool := sql.DBStats{OpenConnections: 5, InUse: 4, Idle: 1, WaitCount: 12, WaitDuration: 3 * time.Second}
+	srv, _, _ := newTestServerWithActivity(t, nil, fakeActivity{pool: pool})
+
+	resp, err := srv.Client().Get(srv.URL + "/api/runtime")
+	if err != nil {
+		t.Fatalf("GET /api/runtime error = %v", err)
+	}
+	defer resp.Body.Close()
+	var got web.Runtime
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decoding runtime: %v", err)
+	}
+	want := web.PoolStats{Open: 5, InUse: 4, Idle: 1, WaitCount: 12, WaitDuration: 3 * time.Second}
+	if got.Goroutines == 0 || got.Pool != want {
+		t.Errorf("GET /api/runtime = %+v, want a goroutine count and pool %+v", got, want)
 	}
 }
 

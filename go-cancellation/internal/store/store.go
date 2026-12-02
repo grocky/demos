@@ -69,6 +69,9 @@ func Open(ctx context.Context, databaseURL string, opts Options, hub *timeline.H
 	return &Store{db: db, appName: opts.ApplicationName, hub: hub}, nil
 }
 
+// PoolStats returns the state of the connection pool.
+func (s *Store) PoolStats() sql.DBStats { return s.db.Stats() }
+
 // Close releases the connection pool.
 func (s *Store) Close() error { return s.db.Close() }
 
