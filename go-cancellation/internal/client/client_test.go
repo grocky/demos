@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/client"
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 	"github.com/grocky/demos/go-cancellation/internal/web"
 )
@@ -325,5 +326,39 @@ func TestRuntime(t *testing.T) {
 	want := web.PoolStats{Open: 5, InUse: 5, WaitCount: 7, WaitDuration: 3 * time.Second}
 	if got.Goroutines != 12 || got.Pool != want {
 		t.Errorf("Runtime() = %+v, want 12 goroutines and pool %+v", got, want)
+	}
+}
+
+func TestFormatScenario(t *testing.T) {
+	t.Parallel()
+	mistake := scenario.Scenario{Name: "severed-chain", Description: "A fresh root.", PairedWith: "severed-chain-fixed",
+		Code: scenario.CodeExcerpt{File: "internal/web/unpropagated.go", Lines: "return context.WithTimeout(context.Background(), d)"}}
+	fix := scenario.Scenario{Name: "severed-chain-fixed", Description: "Derived.",
+		Code: scenario.CodeExcerpt{File: "internal/web/web.go", Lines: "ctx, cancel = context.WithTimeout(ctx, d)"}}
+	tests := []struct {
+		name   string
+		s      scenario.Scenario
+		paired *scenario.Scenario
+		want   string
+	}{
+		{name: "unpaired, no code", s: scenario.Scenario{Name: "request-timeout", Description: "Times out."},
+			want: "request-timeout\n  Times out.\n"},
+		{name: "paired", s: mistake, paired: &fix, want: `severed-chain
+  A fresh root.
+
+  internal/web/unpropagated.go:
+    return context.WithTimeout(context.Background(), d)
+
+  compare with severed-chain-fixed, internal/web/web.go:
+    ctx, cancel = context.WithTimeout(ctx, d)
+`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := client.FormatScenario(tc.s, tc.paired); got != tc.want {
+				t.Errorf("FormatScenario() =\n%s\nwant:\n%s", got, tc.want)
+			}
+		})
 	}
 }

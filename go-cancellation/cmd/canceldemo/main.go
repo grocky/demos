@@ -42,7 +42,7 @@ const usage = `usage: canceldemo <command> [flags]
 
 commands:
   serve       run the server and UI
-  scenarios   list the scenarios
+  scenarios   list the scenarios; "scenarios NAME" shows one, with its code and its pair's
   run         run a scenario from the terminal; Ctrl-C cancels it
   watch-db    show the demo's queries running on Postgres, live
   load        hit the server with a burst of runs that all hang up, and time a healthy run alongside
@@ -136,9 +136,26 @@ func listScenarios(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if err != nil {
 		return err
 	}
-	for _, s := range scenarios {
-		fmt.Fprintf(stdout, "%-24s %s\n", s.Name, s.Description)
+	if fs.NArg() == 0 {
+		for _, s := range scenarios {
+			fmt.Fprintf(stdout, "%-26s %s\n", s.Name, s.Description)
+		}
+		return nil
 	}
+	// One scenario in full: its code, next to the code of the scenario it is paired with.
+	byName := map[string]scenario.Scenario{}
+	for _, s := range scenarios {
+		byName[s.Name] = s
+	}
+	s, ok := byName[fs.Arg(0)]
+	if !ok {
+		return fmt.Errorf("unknown scenario %q", fs.Arg(0))
+	}
+	var paired *scenario.Scenario
+	if p, ok := byName[s.PairedWith]; ok {
+		paired = &p
+	}
+	fmt.Fprint(stdout, client.FormatScenario(s, paired))
 	return nil
 }
 

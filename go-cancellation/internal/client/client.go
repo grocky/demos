@@ -247,3 +247,26 @@ func withContextErr(ctx context.Context, err error) error {
 	}
 	return err
 }
+
+// FormatScenario describes s for the terminal: its description, and its code excerpt next to that of the
+// scenario it is paired with, if any.
+func FormatScenario(s scenario.Scenario, paired *scenario.Scenario) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n  %s\n", s.Name, s.Description)
+	if s.Code.File != "" {
+		fmt.Fprintf(&b, "\n  %s:\n%s", s.Code.File, indent(s.Code.Lines, "    "))
+	}
+	if paired != nil && paired.Code.File != "" {
+		fmt.Fprintf(&b, "\n  compare with %s, %s:\n%s", paired.Name, paired.Code.File, indent(paired.Code.Lines, "    "))
+	}
+	return b.String()
+}
+
+// indent prefixes every line of s, expanding tabs so the code lines up in any terminal.
+func indent(s, prefix string) string {
+	var b strings.Builder
+	for l := range strings.Lines(strings.TrimRight(s, "\n") + "\n") {
+		b.WriteString(prefix + strings.ReplaceAll(l, "\t", "    "))
+	}
+	return b.String()
+}
