@@ -202,7 +202,7 @@ type Scenario struct {
 | `deadline-not-propagated` | 4 | client `--timeout=1s`, `PropagateDeadline=false`, delay 5s | Client gives up at 1s **and closes the connection**, so the server is cancelled by disconnect (type 1), not by deadline. Contrast with the next scenario. |
 | `deadline-propagated` | 4, 2 | same, `PropagateDeadline=true` | Server ctx has a deadline from the header; cancellation cause is the propagated deadline; the server stops at the same time as the client, even if a proxy kept the connection open. |
 | `fan-out-fail-fast` | 5, 6 | payments query raises an error at 1s, others delay 10s | Orders and recommendations cancelled; cause is the payments error. |
-| `rollback-on-cancel` | 7 | save-report step delay 5s between inserts; client cancels at 1s into step 4 | Transaction rolled back; row count for the report is zero. |
+| `rollback-on-cancel` | 7 | save-report delay 5s, slept on the server between the header insert and the line inserts; client cancels at 1.5s, about 0.9s into the save | Transaction rolled back; the run's report has zero rows (`reports` and `report_lines` are keyed by run ID, so the acceptance suite counts them). The success scenarios expect their rows saved. |
 | `detached-audit` | 8 | client cancels during step 2 | Audit row exists for a cancelled run, written after the request ended. |
 | `graceful-shutdown` | 10 | long delays; presenter shuts the server down mid-run | Phase 1 "draining" (new runs refused, in-flight continue); phase 2 cancel with `ErrServerShutdown`. |
 
@@ -486,7 +486,7 @@ type Store interface {
     Orders(ctx context.Context, id int64, q Query) ([]Order, error)
     Payments(ctx context.Context, id int64, q Query) ([]Payment, error)
     Recommendations(ctx context.Context, id int64, q Query) ([]Product, error)
-    SaveReport(ctx context.Context, r Report, q Query) error
+    SaveReport(ctx context.Context, runID string, r Report, q Query) error
     WriteAudit(ctx context.Context, e AuditEntry) error
 }
 ```
