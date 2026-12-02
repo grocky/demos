@@ -18,7 +18,10 @@ var ErrInvalidKnobs = errors.New("invalid knobs")
 type Step string
 
 const (
-	StepLoadCustomer Step = "load-customer"
+	StepLoadCustomer    Step = "load-customer"
+	StepOrders          Step = "orders"
+	StepPayments        Step = "payments"
+	StepRecommendations Step = "recommendations"
 )
 
 // Duration is a time.Duration that reads and writes as a Go duration string ("1.5s") in JSON, so knobs are
@@ -51,6 +54,9 @@ type Knobs struct {
 	RequestTimeout Duration `json:"requestTimeout,omitempty"`
 	// Delays is how long each step's database query sleeps on the Postgres server.
 	Delays map[Step]Duration `json:"delays,omitempty"`
+	// ClientCancelAfter is when the client (UI or CLI) cancels the run by hanging up. Zero means it never
+	// does. The client acts on it; the server ignores it, because a server cannot cancel on a client's behalf.
+	ClientCancelAfter Duration `json:"clientCancelAfter,omitempty"`
 }
 
 // WithOverrides returns a copy of k with the knobs present in raw (a JSON object) replaced. Empty or null raw
@@ -85,8 +91,25 @@ func Catalog() []Scenario {
 			Description: "Baseline: every step finishes quickly and nothing is cancelled.",
 			Knobs: Knobs{
 				Delays: map[Step]Duration{
-					StepLoadCustomer: Duration(200 * time.Millisecond),
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(300 * time.Millisecond),
+					StepPayments:        Duration(250 * time.Millisecond),
+					StepRecommendations: Duration(400 * time.Millisecond),
 				},
+			},
+		},
+		{
+			Name: "client-abort",
+			Description: "The client gives up during the three parallel queries. Hanging up cancels the request " +
+				"context, the cancellation reaches all three queries, and Postgres stops them.",
+			Knobs: Knobs{
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(10 * time.Second),
+					StepPayments:        Duration(10 * time.Second),
+					StepRecommendations: Duration(10 * time.Second),
+				},
+				ClientCancelAfter: Duration(1500 * time.Millisecond),
 			},
 		},
 	}

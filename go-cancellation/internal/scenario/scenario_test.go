@@ -26,6 +26,26 @@ func TestCatalogIsWellFormed(t *testing.T) {
 	}
 }
 
+func TestClientCancelScenariosCancelWhileWorkIsInFlight(t *testing.T) {
+	t.Parallel()
+	for _, s := range scenario.Catalog() {
+		after := s.Knobs.ClientCancelAfter
+		if after == 0 {
+			continue
+		}
+		var total scenario.Duration
+		for _, d := range s.Knobs.Delays {
+			total += d
+		}
+		if total <= after {
+			t.Errorf("scenario %q cancels at %v but its work only takes %v: nothing would be in flight", s.Name, after.Std(), total.Std())
+		}
+	}
+	if s, ok := scenario.Find("client-abort"); !ok || s.Knobs.ClientCancelAfter == 0 {
+		t.Errorf("Find(client-abort) = %+v, %v, want a scenario that cancels from the client", s, ok)
+	}
+}
+
 func TestFind(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
@@ -131,6 +151,15 @@ func TestKnobsWithOverrides(t *testing.T) {
 			},
 		},
 		{
+			name:      "overrides the client-side cancel",
+			overrides: `{"clientCancelAfter": "1.5s"}`,
+			want: scenario.Knobs{
+				RequestTimeout:    base.RequestTimeout,
+				Delays:            base.Delays,
+				ClientCancelAfter: scenario.Duration(1500 * time.Millisecond),
+			},
+		},
+		{
 			name:      "rejects unknown knobs",
 			overrides: `{"requestTimout": "2s"}`,
 			wantErr:   scenario.ErrInvalidKnobs,
@@ -148,6 +177,9 @@ func TestKnobsWithOverrides(t *testing.T) {
 			}
 			if got.RequestTimeout != tc.want.RequestTimeout {
 				t.Errorf("WithOverrides(%s).RequestTimeout = %v, want %v", tc.overrides, got.RequestTimeout.Std(), tc.want.RequestTimeout.Std())
+			}
+			if got.ClientCancelAfter != tc.want.ClientCancelAfter {
+				t.Errorf("WithOverrides(%s).ClientCancelAfter = %v, want %v", tc.overrides, got.ClientCancelAfter.Std(), tc.want.ClientCancelAfter.Std())
 			}
 			if len(got.Delays) != len(tc.want.Delays) {
 				t.Fatalf("WithOverrides(%s).Delays = %v, want %v", tc.overrides, got.Delays, tc.want.Delays)
