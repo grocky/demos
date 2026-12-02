@@ -1,0 +1,146 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/grocky/demos/go-cancellation/internal/report"
+	"github.com/grocky/demos/go-cancellation/internal/store"
+	"github.com/grocky/demos/go-cancellation/internal/timeline"
+)
+
+// openTestStore connects to the Postgres started by `make db-up`. Each test passes its own application name so
+// that its pg_stat_activity checks only see its own queries, even when tests run in parallel.
+func openTestStore(t *testing.T, appName string) (*store.Store, *timeline.Hub) {
+	t.Helper()
+	url := os.Getenv("CANCELDEMO_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("CANCELDEMO_TEST_DATABASE_URL not set; run `make test-integration`")
+	}
+	hub := timeline.NewHub(10)
+	s, err := store.Open(t.Context(), url, store.Options{ApplicationName: appName}, hub)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	return s, hub
+}
+
+func TestLoadCustomer(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-load")
+
+	tests := []struct {
+		name    string
+		id      int64
+		want    report.Customer
+		wantErr error
+	}{
+		{name: "existing customer", id: 1, want: report.Customer{ID: 1, Name: "Ada Lovelace"}},
+		{name: "missing customer", id: 999, wantErr: store.ErrNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.LoadCustomer(t.Context(), tc.id, report.Query{Delay: 10 * time.Millisecond})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("LoadCustomer(%d) error = %v, want %v", tc.id, err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("LoadCustomer(%d) = %+v, want %+v", tc.id, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadCustomerTakesTheInjectedDelayOnTheServer(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-delay")
+
+	start := time.Now()
+	if _, err := s.LoadCustomer(t.Context(), 1, report.Query{Delay: 300 * time.Millisecond}); err != nil {
+		t.Fatalf("LoadCustomer() error = %v", err)
+	}
+	if took := time.Since(start); took < 300*time.Millisecond {
+		t.Errorf("LoadCustomer(delay 300ms) took %v, want at least 300ms", took)
+	}
+}
+
+func TestCancellationStopsTheQueryOnThePostgresServer(t *testing.T) {
+	t.Parallel()
+	s, hub := openTestStore(t, "canceldemo-test-cancel")
+	run := hub.StartRun("run-1")
+	ctx, cancel := context.WithCancelCause(timeline.WithRunID(t.Context(), "run-1"))
+	errClientGone := errors.New("client went away")
+	time.AfterFunc(300*time.Millisecond, func() { cancel(errClientGone) })
+
+	start := time.Now()
+	_, err := s.LoadCustomer(ctx, 1, report.Query{Delay: 3 * time.Second})
+	returned := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("LoadCustomer() after cancel: error = %v, want it to wrap context.Canceled", err)
+	}
+	if returned > time.Second {
+		t.Errorf("LoadCustomer() returned %v after start, want promptly after the 300ms cancel", returned)
+	}
+
+	// Give the server a moment to act on the cancel request, then look.
+	time.Sleep(300 * time.Millisecond)
+	active, err := s.Activity(t.Context())
+	if err != nil {
+		t.Fatalf("Activity() error = %v", err)
+	}
+	if len(active) > 0 {
+		t.Errorf("queries still running on the server after cancel: %+v", active)
+	}
+
+	events, _ := run.Since(0)
+	if len(events) != 2 || events[1].Kind != timeline.KindCancelled || events[1].Cause != errClientGone.Error() {
+		t.Errorf("db events = %+v, want start then cancelled with cause %q", events, errClientGone)
+	}
+
+	waitUntilIdle(t, s)
+}
+
+func TestActivityDescribesRunningQueries(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-activity")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.LoadCustomer(t.Context(), 2, report.Query{Delay: time.Second})
+	}()
+	t.Cleanup(func() { <-done })
+
+	time.Sleep(300 * time.Millisecond)
+	active, err := s.Activity(t.Context())
+	if err != nil {
+		t.Fatalf("Activity() error = %v", err)
+	}
+	if len(active) != 1 {
+		t.Fatalf("Activity() returned %d queries, want 1: %+v", len(active), active)
+	}
+	q := active[0]
+	if !strings.Contains(q.Query, "pg_sleep") || q.PID == 0 || q.Running < 200*time.Millisecond {
+		t.Errorf("Activity()[0] = %+v, want the sleeping query with a PID and a running time of at least 200ms", q)
+	}
+}
+
+// waitUntilIdle waits for queries this test left running on the server, so they don't outlive the test.
+func waitUntilIdle(t *testing.T, s *store.Store) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		active, err := s.Activity(t.Context())
+		if err == nil && len(active) == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Errorf("queries still running on the server 5s after the test")
+}
