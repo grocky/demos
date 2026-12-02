@@ -22,7 +22,10 @@ The demo should make these points visible, not just claim them:
    the client.
 4. Cancellation does **not** cross process boundaries by itself. HTTP client disconnects do; client deadlines
    don't unless you propagate them.
-5. Ignoring the context has visible costs: leaked goroutines, queries that keep running, wasted work.
+5. When the context is **not propagated**, or the work **cannot be cancelled**, the caller gives up but the
+   work does not. That has visible, compounding costs: queries that keep running, leaked goroutines, an
+   exhausted connection pool that slows down healthy requests. Section 6 covers this failure family in depth
+   and shows the fix for each case side by side.
 6. Some work must deliberately outlive cancellation (`context.WithoutCancel`), and some cleanup must run
    because of it (`context.AfterFunc`).
 
@@ -87,9 +90,15 @@ flowchart TD
         B2[payments query]
         B3[recommendations query]
     end
-    B --> C["3. Save report<br/>(transaction: insert header + lines)"]
-    C --> D["4. Audit log<br/>(detached: WithoutCancel + own timeout)"]
+    B --> S["3. Score customer<br/>(CPU-bound 'legacy library' with no ctx parameter)"]
+    S --> C["4. Save report<br/>(transaction: insert header + lines)"]
+    C --> D["5. Audit log<br/>(detached: WithoutCancel + own timeout)"]
+    C -. "go" .-> N["6. Notify customer<br/>(background goroutine, owned and waited on by the Service)"]
 ```
+
+Step 3 is deliberately **not** a DB call. It stands in for work that has no context in its API (a third-party
+library, a CPU-bound computation, a blocking call), so the demo can show what you can and cannot do when
+cancellation has nothing to hook into.
 
 Each DB call embeds `pg_sleep($delay)` in its SQL, so latency is real server-side work that Postgres must
 actually stop. This is what lets the demo prove cancellation reached the database, using `pg_stat_activity`.
@@ -109,6 +118,7 @@ flowchart TD
     G1[orders] 
     G2[payments]
     G3[recommendations]
+    SC["score customer<br/>no ctx parameter: nothing to cancel<br/>(see section 6)"]
     TX["tx ctx<br/>database/sql rolls back on cancel"]
     AUD["audit ctx<br/>WithoutCancel(run ctx) + WithTimeout(auditTimeout)"]
 
@@ -118,13 +128,14 @@ flowchart TD
     G --> G1
     G --> G2
     G --> G3
+    DL -. "ctx stops here" .-> SC
     DL --> TX
     DL -. "WithoutCancel: values kept, cancellation cut" .-> AUD
 ```
 
 ## 4. Cancellation types and where they appear
 
-Each row is one kind of cancellation. Each becomes at least one named scenario (section 5).
+Each row is one kind of cancellation. Each becomes at least one named scenario (section 5, and section 6 for type 11).
 
 | # | Type | API | Triggered by | Originates at | Observed by | What the demo shows |
 |---|---|---|---|---|---|---|
@@ -134,11 +145,11 @@ Each row is one kind of cancellation. Each becomes at least one named scenario (
 | 4 | Deadline propagation across processes | `WithDeadline` from header | CLI `--timeout` or UI timeout field | CLI / UI | HTTP and below | Without the header, the server keeps working after the client gave up. With it, the server stops at the same moment. |
 | 5 | Sibling failure (fail fast) | `errgroup.WithContext` | `failStep` knob on one fan-out query | App | other fan-out queries | One query errors; the other two are cancelled mid-flight. |
 | 6 | Cancel with cause | `WithCancelCause`, `context.Cause` | Any of the above | Any | All | Every timeline event records both `Err` and `Cause`, so the audience sees *why*, not just *that*. |
-| 7 | Transaction rollback | `BeginTx(ctx)` | Cancel during step 3 | Any | DB | `database/sql` rolls the transaction back; no partial report rows exist afterwards. |
-| 8 | Detached work | `WithoutCancel` | Cancel during or before step 4 | Any | (not observed: that is the point) | The audit row is written even though the request was cancelled. Has its own timeout so it cannot hang. |
+| 7 | Transaction rollback | `BeginTx(ctx)` | Cancel during step 4 | Any | DB | `database/sql` rolls the transaction back; no partial report rows exist afterwards. |
+| 8 | Detached work | `WithoutCancel` | Cancel during or before step 5 | Any | (not observed: that is the point) | The audit row is written even though the request was cancelled. Has its own timeout so it cannot hang. |
 | 9 | Cleanup on cancel | `AfterFunc` | Any cancellation | Any | App | A registered cleanup (release a reservation, log "abandoned") runs exactly once on cancel, and not at all on success. |
 | 10 | Graceful shutdown | `signal.NotifyContext`, `Server.Shutdown`, `BaseContext` | SIGTERM / Ctrl-C on the server, or the admin endpoint | Process | Every in-flight run | New requests are refused; in-flight runs get a grace period, then are cancelled with cause `ErrServerShutdown`. |
-| 11 | Ignored context (anti-pattern) | `WithoutCancel` used to simulate the bug | `ignoreContext` knob per layer | n/a | Nobody, which is the problem | Client aborts, yet the query keeps running and the goroutine count stays high until the work finishes. |
+| 11 | Non-propagation and uncancellable work (anti-patterns) | `context.Background()`, non-`Context` APIs, no-ctx functions | `Propagation` and `ScoreMode` knobs | Any | Nobody, which is the problem | The caller stops waiting but the work carries on. A family of cases with its own section: see section 6. |
 
 Two subtleties the demo calls out explicitly, because they surprise people:
 
@@ -147,9 +158,10 @@ Two subtleties the demo calls out explicitly, because they surprise people:
   ends. Scenario `graceful-shutdown` shows both phases.
 - **How the driver cancels matters.** On cancel, pgx can either send a Postgres cancel request (the server
   stops the query) or just close the socket (the server may keep running `pg_sleep` until it next writes to
-  the client). The DB activity panel makes the difference visible. The store exposes this as a server flag,
-  `--db-cancel-mode=cancel-request|close-conn`. The pgx v5 default and the exact handler API are to be
-  confirmed in the first implementation slice (see Open questions).
+  the client). The DB activity panel makes the difference visible. The store keeps one connection pool per
+  mode and the `DBCancelMode` knob picks one per run, so both are demoable from the UI (scenario
+  `driver-closes-socket` in section 6). The pgx v5 default and the exact handler API are to be confirmed in
+  the first implementation slice (see Open questions).
 
 ## 5. Scenarios
 
@@ -164,7 +176,9 @@ type Knobs struct {
     AuditTimeout   time.Duration          // bound on the detached audit write
     Delays         map[Step]time.Duration // pg_sleep per step
     FailStep       Step                   // "" = none; that step's query raises an error
-    IgnoreContext  map[Layer]bool         // simulate a layer that drops ctx
+    Propagation    map[Boundary]Mode      // how ctx crosses each boundary; default "propagate" (section 6)
+    ScoreMode      ScoreMode              // how the no-ctx scoring step is called (section 6)
+    DBCancelMode   DBCancelMode           // cancel-request | close-conn (section 4)
     ClientCancelAfter time.Duration       // client-side; used by CLI and UI, never sent to the server
     PropagateDeadline bool                // client sends X-Request-Deadline
 }
@@ -175,6 +189,8 @@ type Scenario struct {
     Description string
     Knobs       Knobs
     Expect      Expectation // what the run must show; drives the acceptance tests
+    Code        CodeExcerpt // the few lines that matter, shown in the UI and CLI (bad and fixed, for section 6)
+    PairedWith  string      // the anti-pattern's fix, or the fix's anti-pattern, for side-by-side runs
 }
 ```
 
@@ -187,12 +203,123 @@ type Scenario struct {
 | `deadline-not-propagated` | 4 | client `--timeout=1s`, `PropagateDeadline=false`, delay 5s | Client gives up at 1s **and closes the connection**, so the server is cancelled by disconnect (type 1), not by deadline. Contrast with the next scenario. |
 | `deadline-propagated` | 4, 2 | same, `PropagateDeadline=true` | Server ctx has a deadline from the header; cancellation cause is the propagated deadline; the server stops at the same time as the client, even if a proxy kept the connection open. |
 | `fan-out-fail-fast` | 5, 6 | payments query raises an error at 1s, others delay 10s | Orders and recommendations cancelled; cause is the payments error. |
-| `rollback-on-cancel` | 7 | save-report step delay 5s between inserts; client cancels at 1s into step 3 | Transaction rolled back; row count for the report is zero. |
+| `rollback-on-cancel` | 7 | save-report step delay 5s between inserts; client cancels at 1s into step 4 | Transaction rolled back; row count for the report is zero. |
 | `detached-audit` | 8 | client cancels during step 2 | Audit row exists for a cancelled run, written after the request ended. |
 | `graceful-shutdown` | 10 | long delays; presenter shuts the server down mid-run | Phase 1 "draining" (new runs refused, in-flight continue); phase 2 cancel with `ErrServerShutdown`. |
-| `ignored-context` | 11 | `IgnoreContext[db]=true`, client cancels at 1s, delay 8s | Client sees cancel at 1s; DB query keeps running to 8s in `pg_stat_activity`; goroutine count stays elevated until then. |
 
-## 6. Observability: the timeline
+The anti-pattern scenarios for type 11 have their own catalog in section 6.
+
+## 6. When cancellation can't reach the work
+
+Cancellation in Go is **cooperative**. A context is only a signal: the work stops only if the code doing it
+*receives* the context and *checks* it. That fails in two distinct ways, and the demo gives each its own set of
+scenarios:
+
+- **Not propagated.** The callee could honour a context, but the caller never hands over the right one.
+- **Cannot be cancelled.** The callee has no way to receive a context (no `ctx` parameter), or never checks it.
+
+In both cases the caller can stop **waiting**, but it cannot stop the **work**. The demo's central message for
+this section: *abandoning work is not cancelling it.* Abandoned work still holds connections, CPU, memory and
+goroutines, and it keeps writing results nobody will read.
+
+### Propagation modes
+
+The `Propagation` knob sets how the context crosses each boundary. Each mode is real code, not a simulated
+flag check, so the audience sees the actual mistake.
+
+| Boundary | Where |
+|---|---|
+| `http-app` | handler calling `report.Service.Generate` |
+| `app-store` | service calling a store method |
+| `store-driver` | store calling `database/sql` |
+| `app-background` | service starting a background goroutine (notification after the report is saved) |
+
+| Mode | The code at that boundary | How it happens in real code |
+|---|---|---|
+| `propagate` | passes `ctx` through | Correct. The default. |
+| `drop` | `context.Background()` or `context.TODO()` | The function had no ctx when written; ctx was added to the API later but not threaded through. |
+| `new-root` | `context.WithTimeout(context.Background(), 30*time.Second)` | Someone "adds a timeout" and severs the chain: the deadline works, the caller's cancel never arrives. |
+| `no-ctx-api` | `db.Query` / `db.Exec` instead of `QueryContext` / `ExecContext` | Older APIs that still compile and look fine. `go vet` does not flag them. |
+| `request-ctx` | passes `r.Context()` into a goroutine that outlives the request | The reverse mistake: propagating a context that *should* be cut. Only valid on `app-background`. |
+
+### Calling work that has no context
+
+The scoring step (step 3) has the signature `Score(data CustomerData) Score`: no context, CPU-bound for a
+configurable duration. The `ScoreMode` knob picks how the app calls it:
+
+| ScoreMode | Code | Caller responsive? | Work stops? | Leaks? |
+|---|---|---|---|---|
+| `blocking` | `s := Score(data)` | No: blocked until scoring ends | No | No |
+| `abandon` | goroutine + `select` on `ctx.Done()` and a **buffered** result channel | Yes | No: runs to completion | No: exits when done |
+| `abandon-leaky` | same, with an **unbuffered** channel | Yes | No | **Yes**: the goroutine blocks forever on send |
+| `cooperative` | `ScoreContext(ctx, data)`: same algorithm, checks `ctx.Err()` every chunk | Yes | Yes, within one chunk (~10ms) | No |
+
+`cooperative` is the fix when you own the code. `abandon` is the best you can do when you don't, and the demo
+shows its cost honestly: the CPU stays busy and the goroutine count stays up until the work ends.
+
+### Anti-pattern scenarios
+
+Each anti-pattern is paired with the scenario that fixes it (`PairedWith`), and the UI can pin one timeline next
+to the other.
+
+| Scenario | Setup | What the audience sees | Paired fix |
+|---|---|---|---|
+| `dropped-context` | `Propagation[app-store]=drop`; orders delay 8s; client cancels at 1s | Client is told "cancelled" at 1s. The orders query stays in `pg_stat_activity` until 8s. Timeline shows DB events arriving after the run ended, flagged as orphaned work. | `client-abort` |
+| `non-context-api` | `Propagation[store-driver]=no-ctx-api`; same timing | Identical outcome to `dropped-context`, from code that *looks* correct. The excerpt shows a one-word diff: `Query` vs `QueryContext`. Mentions the `noctx` and `contextcheck` linters. | `client-abort` |
+| `severed-chain` | `Propagation[http-app]=new-root`; `RequestTimeout=2s`; fan-out delay 20s; client cancels at 1s | Neither the client cancel (1s) nor the request timeout (2s) reaches the app. Work stops only when the inner 30s timeout fires or the queries finish. | `severed-chain-fixed`: `WithTimeout(ctx, 30s)`, where the derived timeout can only shorten the parent's |
+| `uncancellable-step` | `ScoreMode=blocking`; scoring 6s; client cancels at 1s | Cancellation is **late, not lost**: the handler sits in `Score` until 6s, then step 4 sees the cancelled ctx and stops at once. One no-ctx call delays cancellation for the whole chain. | `cooperative-step` |
+| `abandon-uncancellable` | `ScoreMode=abandon`; same timing | The caller returns at 1s. The "busy scorers" gauge and goroutine count stay up until 6s, then drop. Responsive, but not free. | `cooperative-step` |
+| `abandon-leak` | `ScoreMode=abandon-leaky`; same timing | Caller returns at 1s. At 6s scoring finishes, the goroutine blocks on send, and the goroutine count **never comes back down**. Each run adds one more. | `abandon-uncancellable` (buffered channel) |
+| `cooperative-step` | `ScoreMode=cooperative`; same timing | Scoring stops within ~10ms of the cancel; nothing outlives the request. | (the fix) |
+| `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. | `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
+| `driver-closes-socket` | `DBCancelMode=close-conn`; delay 8s; client cancels at 1s | Go propagated correctly and the store returns at 1s, yet the server-side query may keep running, because the driver closed the socket rather than asking Postgres to cancel. Propagated in Go, not to the server. | `client-abort` (`cancel-request`) |
+| `pool-exhaustion` | Load run: 20 concurrent `dropped-context` runs, each cancelled at 500ms, pool `MaxOpenConns=5`; one `happy-path` run every second alongside | The "why it matters in production" moment. Orphaned queries hold every connection, so healthy `happy-path` runs wait for a connection: their latency jumps from ~50ms to seconds. Pool stats show `WaitCount` and `WaitDuration` climbing. | Same load with `client-abort`: the pool frees in milliseconds and healthy latency stays flat |
+
+### Example: dropped context, end to end
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant H as HTTP layer
+    participant A as App
+    participant D as Store
+    participant PG as Postgres
+
+    C->>H: POST /api/runs {scenario: dropped-context}
+    H->>A: Generate(r.Context(), knobs)
+    A->>D: Orders(context.Background(), ...)
+    D->>PG: SELECT ..., pg_sleep(8)
+    Note over C: cancels at 1s
+    C--xH: connection closed
+    H->>H: r.Context() cancelled
+    Note over A: blocked in Orders: nothing it holds is listening
+    Note over D,PG: query keeps running, holding a pool connection
+    PG-->>D: rows (at 8s)
+    D-->>A: result (at 8s), event flagged orphaned
+    A->>A: next step sees cancelled ctx, stops
+    Note over C: never sees the result
+```
+
+### Making orphaned work visible
+
+- Each run records when it **ended for the caller** (handler returned or client disconnected). Any later
+  event from the app or DB layer is flagged `Orphaned: true`. The UI shades orphaned events in its own colour,
+  and the run summary reads, for example, *"orphaned work: 7.0s across 1 query; 1 goroutine still running."*
+- `GET /api/runtime` reports goroutine count, busy scorers, and `sql.DBStats` for each pool (`OpenConnections`,
+  `InUse`, `WaitCount`, `WaitDuration`). The UI shows them as live gauges.
+- `canceldemo load` drives the concurrent runs for `pool-exhaustion` and prints healthy-run latency as it goes.
+
+### Keeping deliberately wrong code honest
+
+The anti-patterns break the project's own Go rules (`context.Background()` in library code, non-`Context`
+database calls). To keep that contained and obvious:
+
+- All deliberately wrong code at a boundary lives in one file per package, `unpropagated.go`, and nowhere
+  else. Each function there has a comment naming the mistake and the scenario that shows it.
+- The correct path stays the default everywhere; a wrong mode is only reachable through an explicit knob.
+- If a linter that flags these patterns is added, it is configured to exclude only `unpropagated.go`.
+
+## 7. Observability: the timeline
 
 Seeing *where* cancellation landed is the whole demo, so it gets first-class support.
 
@@ -206,6 +333,7 @@ type Event struct {
     Kind    Kind          // start, done, cancelled, error, info
     Err     string        // ctx.Err() or the step error
     Cause   string        // context.Cause(ctx), when different from Err
+    Orphaned bool         // emitted after the run ended for the caller (section 6)
 }
 ```
 
@@ -214,12 +342,13 @@ type Event struct {
 - `POST /api/runs` responds with `application/x-ndjson`: one JSON event per line, flushed as it happens, then a
   final `result` line. One request carries both the work and its events, so aborting the stream **is** the
   client cancellation. No second channel is needed.
-- Events emitted *after* the client disconnects (the `ignored-context` and `detached-audit` cases) cannot go
+- Events emitted *after* the client disconnects (the section 6 anti-patterns and `detached-audit`) cannot go
   back on that stream. The hub keeps the last N runs in memory; `GET /api/runs/{id}/events` returns the full
   timeline, and the UI fetches it after an abort to show the "afterlife" of the run.
 - `GET /api/db/activity` returns the demo's rows from `pg_stat_activity` (filtered by `application_name`).
   The UI polls it every 250ms; `canceldemo watch-db` prints it.
-- `GET /api/runtime` returns `runtime.NumGoroutine()` for the leak demo.
+- `GET /api/runtime` returns goroutine count, busy scorers and per-pool `sql.DBStats` for the section 6
+  demos. Events after a run ended for the caller are flagged `Orphaned` (section 6).
 
 ### Example: client abort, end to end
 
@@ -277,7 +406,7 @@ sequenceDiagram
 The admin endpoint `POST /api/admin/shutdown` triggers the same path as SIGTERM so it can be driven from the
 UI. It is only registered when the server is started with `--allow-shutdown`, and it binds to localhost.
 
-## 7. Interfaces
+## 8. Interfaces
 
 ### HTTP API
 
@@ -288,18 +417,21 @@ UI. It is only registered when the server is started with `--allow-shutdown`, an
 | `POST /api/runs` | Start a run. Body: `{"scenario": "...", "knobs": {...overrides}}`. Optional header `X-Request-Deadline` (RFC 3339 with ms). Streams NDJSON events. |
 | `GET /api/runs/{id}/events` | Full timeline for a recent run, including events after the client left. |
 | `GET /api/db/activity` | Current demo queries from `pg_stat_activity`. |
-| `GET /api/runtime` | Goroutine count. |
+| `GET /api/runtime` | Goroutine count, busy scorers, connection pool stats. |
 | `POST /api/admin/shutdown` | Trigger graceful shutdown (only with `--allow-shutdown`). |
 
 ### CLI
 
 ```text
-canceldemo serve      [--addr :8080] [--db-url ...] [--drain-timeout 5s] [--db-cancel-mode cancel-request]
+canceldemo serve      [--addr :8080] [--db-url ...] [--drain-timeout 5s] [--max-open-conns 5]
                       [--allow-shutdown]
 canceldemo scenarios                          # list the catalog
 canceldemo run        --scenario client-abort [--cancel-after 1.5s] [--timeout 1s] [--propagate-deadline]
                       [--knob request-timeout=2s ...] [--server http://localhost:8080]
 canceldemo watch-db   [--server ...]          # live pg_stat_activity view
+canceldemo load       --scenario dropped-context --concurrency 20 [--cancel-after 500ms]
+                      [--healthy happy-path --healthy-every 1s] [--duration 30s]
+                      # concurrent runs plus a healthy probe; prints probe latency and pool stats
 ```
 
 `run` builds its root context with `signal.NotifyContext`, so Ctrl-C is a real client cancellation. It prints
@@ -313,9 +445,13 @@ A single page:
 - **Start** and **Cancel** buttons. Cancel calls `abort()` on the `AbortController` passed to `fetch`.
 - **Timeline swimlanes**, one lane per layer (client, http, app, db), with events placed on a shared time axis
   and cancellation events marked with their cause.
-- **DB activity panel** and **goroutine counter**, polled, so the audience watches queries vanish (or not).
+- **DB activity panel** and **runtime gauges** (goroutines, busy scorers, pool in-use and wait count), polled,
+  so the audience watches queries and goroutines vanish, or not.
+- **Orphaned work** shaded in the timeline, with a one-line summary per run.
+- **Code excerpt** for the selected scenario: the few lines that matter, bad and fixed side by side.
+- **Pin and compare**: pin a finished timeline, run its `PairedWith` scenario, and see both on the same axis.
 
-## 8. Package layout
+## 9. Package layout
 
 ```text
 go-cancellation/
@@ -328,11 +464,14 @@ go-cancellation/
     scenario/                # Knobs, Scenario, catalog, Expectation
     timeline/                # Event, Hub, run ID in ctx
     report/                  # Service.Generate: the app layer
-    store/                   # Postgres store, schema, activity query
+      unpropagated.go        # deliberately wrong propagation modes (section 6), nothing else
+    scoring/                 # Score (no ctx, the "legacy library") and ScoreContext (cooperative)
+    store/                   # Postgres store, one pool per DBCancelMode, schema, activity query
       schema.sql
+      unpropagated.go        # non-Context database/sql calls (section 6), nothing else
     web/                     # handlers, NDJSON streaming, deadline header, shutdown
       ui/                    # index.html, app.js, style.css (go:embed)
-    client/                  # HTTP client used by `canceldemo run` and `watch-db`
+    client/                  # HTTP client used by `canceldemo run`, `watch-db` and `load`
   docs/design.md
 ```
 
@@ -353,7 +492,7 @@ type Store interface {
 `Query` carries the injected delay and failure for that call. Keeping fault injection in an explicit argument,
 rather than in context values, follows the rule that contexts carry only request-scoped data.
 
-## 9. Dependencies
+## 10. Dependencies
 
 Standard library first. Two additions, each justified:
 
@@ -365,7 +504,7 @@ Standard library first. Two additions, each justified:
 Postgres runs from `compose.yaml` (Docker). Postgres was chosen over SQLite because it is a separate server
 process: the demo can prove the query was stopped *on the server*, which is the most convincing part.
 
-## 10. Testing strategy
+## 11. Testing strategy
 
 Core logic is test-driven (red, green, refactor), black-box where practical, table-driven by default, run with
 `-race`.
@@ -375,16 +514,18 @@ Core logic is test-driven (red, green, refactor), black-box where practical, tab
 | `scenario` | Table tests: catalog is valid, knob JSON round-trips, overrides merge onto presets. | no |
 | `timeline` | Hub records and replays events in order; concurrent emitters (`-race`); bounded history. | no |
 | `report` | Hand-written fake `Store` that blocks on `ctx.Done()` or a delay. One table case per cancellation type: asserts returned error, `context.Cause`, which steps were cancelled, that `AfterFunc` cleanup ran once, that audit is written after cancel. Uses `testing/synctest` so timeouts run on a fake clock and tests stay fast and deterministic. | no |
+| `scoring` | `ScoreContext` stops within one chunk of cancel and returns `ctx.Err()`; `Score` and `ScoreContext` produce the same result when not cancelled. | no |
+| `report`, section 6 modes | Same fake `Store`, one table case per `Propagation` and `ScoreMode` value. Each asserts two times: when the caller got its answer, and when the underlying work actually stopped (the fake records both). For `abandon-leaky`, the test uses `synctest.Wait` to show the scoring goroutine is still blocked on its send after the caller returned, then drains it so the bubble can exit. That documents the leak instead of hiding it. | no |
 | `web` | `httptest`: NDJSON streaming and flush; client disconnect cancels the handler ctx; `X-Request-Deadline` parsing (table: valid, past, malformed); request timeout maps to 504; shutdown refuses new runs and cancels in-flight runs after the grace period. | no (fake app) |
 | `store` | Integration tests against real Postgres: cancel during `pg_sleep` returns an error wrapping `context.Canceled` and the backend leaves `pg_stat_activity`; cancel mid-transaction leaves no rows; injected failure raises. Skipped unless `CANCELDEMO_TEST_DATABASE_URL` is set; `make test-integration` starts the DB and sets it. | yes |
-| End to end | The scenario catalog *is* the acceptance suite: every scenario runs through the real server and store, and its `Expectation` is asserted against the recorded timeline. | yes |
+| End to end | The scenario catalog *is* the acceptance suite: every scenario runs through the real server and store, and its `Expectation` is asserted against the recorded timeline. For the section 6 scenarios that includes orphaned-event duration, whether the query outlived the client in `pg_stat_activity`, and goroutine count after the run. `pool-exhaustion` asserts that healthy-probe latency rises with `dropped-context` load and stays flat with `client-abort` load, with generous bounds to avoid flakiness. | yes |
 
 **Not test-driven, and why:** the browser UI (`index.html`, `app.js`). It is presentation glue with no
 practical test seam in a no-build-step setup. Its logic is kept thin: it renders events the server already
 classified. It is verified manually by running each scenario, and the same behaviour is covered from the CLI
 in the end-to-end suite.
 
-## 11. Build and run
+## 12. Build and run
 
 The `Makefile` is the entry point (`make help` lists targets):
 
@@ -400,7 +541,7 @@ The `Makefile` is the entry point (`make help` lists targets):
 
 `bin/` is gitignored.
 
-## 12. Implementation plan
+## 13. Implementation plan
 
 Tracer bullet first, then one cancellation type per slice. Every slice ends green and committed.
 
@@ -417,15 +558,24 @@ Tracer bullet first, then one cancellation type per slice. Every slice ends gree
    events.
 7. **Deadline propagation** (type 4).
 8. **Graceful shutdown** (type 10), including the admin endpoint.
-9. **Ignored context** (type 11) and the goroutine counter.
-10. **README** with a presenter script: the order to run scenarios and what to point at in each.
+9. **Dropped context** (section 6): `Propagation` knob with `drop` and `no-ctx-api`, orphaned-event flagging,
+   runtime gauges.
+10. **Severed chain and background goroutines**: `new-root` and `request-ctx` modes.
+11. **Uncancellable work**: `scoring` package and all four `ScoreMode`s, busy-scorer gauge.
+12. **Driver cancel modes**: second pool, `driver-closes-socket`.
+13. **Pool exhaustion**: `canceldemo load`, pool stats, the healthy probe.
+14. **Compare view** in the UI: code excerpts, pin and compare with `PairedWith`.
+15. **README** with a presenter script: the order to run scenarios and what to point at in each.
 
-## 13. Open questions
+## 14. Open questions
 
 1. **pgx cancel behaviour.** Confirm what pgx v5 does by default when a context is cancelled (cancel request vs.
-   socket deadline) and how to select each, so `--db-cancel-mode` can show both. Settle this in slice 1.
+   socket deadline) and how to select each, so the `DBCancelMode` knob can show both. Settle this in slice 1.
 2. **Module path.** Proposed `github.com/grocky/demos/go-cancellation`. Confirm the remote.
 3. **Repo-level tooling.** Each demo is self-contained in its own directory with its own `go.mod` and Makefile.
    A root Makefile or `go.work` can come later if more Go demos appear.
 4. **Presenting without Docker.** If a demo machine may lack Docker, an in-memory store that honours context
    could be a fallback, at the cost of losing the "query killed on the server" proof. Proposed: not now.
+5. **Postgres detecting a dead client.** With `close-conn`, how long the orphaned query survives depends on
+   Postgres noticing the socket is gone (`client_connection_check_interval`, Postgres 14+). Proposed: leave it
+   at the default (off) so the orphan is clearly visible, and mention the setting in the presenter script.
