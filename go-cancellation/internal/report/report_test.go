@@ -19,8 +19,9 @@ import (
 // fakeStore behaves like a well-behaved database: each call takes q.Delay, or returns early with the
 // context's error if the context is cancelled first.
 type fakeStore struct {
-	err   error                    // returned by LoadCustomer after its delay
-	saved map[string]report.Report // reports saved, by run ID
+	err    error                        // returned by LoadCustomer after its delay
+	saved  map[string]report.Report     // reports saved, by run ID
+	audits map[string]report.AuditEntry // audit entries written, by run ID
 }
 
 var (
@@ -84,6 +85,14 @@ func (f fakeStore) SaveReport(ctx context.Context, runID string, r report.Report
 	return nil
 }
 
+func (f fakeStore) WriteAudit(ctx context.Context, e report.AuditEntry, q report.Query) error {
+	if err := wait(ctx, q); err != nil {
+		return err
+	}
+	f.audits[e.RunID] = e
+	return nil
+}
+
 var errBoom = errors.New("boom")
 
 func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -98,8 +107,36 @@ func cancelled(elapsed time.Duration, step scenario.Step, cause string) timeline
 	return e
 }
 
+func timedOut(elapsed time.Duration, step scenario.Step, cause string) timeline.Event {
+	e := ev(elapsed, step, timeline.KindCancelled)
+	e.Err, e.Cause = "context deadline exceeded", cause
+	return e
+}
+
+func detached(e timeline.Event) timeline.Event {
+	e.Detached = true
+	return e
+}
+
+// audited is the audit step starting at start and finishing at done, detached from the run's cancellation.
+func audited(start, done time.Duration) []timeline.Event {
+	return []timeline.Event{
+		detached(ev(start, scenario.StepAudit, timeline.KindStart)),
+		detached(ev(done, scenario.StepAudit, timeline.KindDone)),
+	}
+}
+
+// cleanedUp is the AfterFunc cleanup running at the moment the run is cancelled.
+func cleanedUp(elapsed time.Duration, err, cause string) timeline.Event {
+	e := detached(ev(elapsed, scenario.StepCleanup, timeline.KindInfo))
+	e.Err, e.Cause = err, cause
+	e.Message = "context.AfterFunc: ran on cancel, without waiting for the steps in flight"
+	return e
+}
+
 func TestGenerate(t *testing.T) {
 	errClientGone := errors.New("client went away")
+	errRequestTimeout := errors.New("request timed out")
 	delays := func(load, orders, payments, recs int) map[scenario.Step]scenario.Duration {
 		return map[scenario.Step]scenario.Duration{
 			scenario.StepLoadCustomer:    scenario.Duration(ms(load)),
@@ -109,35 +146,32 @@ func TestGenerate(t *testing.T) {
 		}
 	}
 
-	errRequestTimeout := errors.New("request timed out")
-	timedOut := func(elapsed time.Duration, step scenario.Step, cause string) timeline.Event {
-		e := ev(elapsed, step, timeline.KindCancelled)
-		e.Err, e.Cause = "context deadline exceeded", cause
-		return e
-	}
-
 	tests := []struct {
 		name          string
 		store         fakeStore
 		delays        map[scenario.Step]scenario.Duration
-		queryTimeout  time.Duration // per step; 0 = none
 		saveDelay     time.Duration // how long saving the report takes
+		auditDelay    time.Duration // how long writing the audit entry takes
+		auditTimeout  time.Duration // 0 = the service's default
+		queryTimeout  time.Duration // per step; 0 = none
 		failStep      scenario.Step // this step's query fails after its delay
 		cancelAfter   time.Duration // caller cancels; 0 = never
 		callerTimeout time.Duration // caller's own deadline, with cause errRequestTimeout; 0 = none
 		wantReport    report.Report
 		wantErr       error
 		wantNotErr    error
+		wantAudit     report.AuditOutcome // "" = no audit entry written
 		wantEvents    []timeline.Event
 	}{
 		{
-			name:      "loads the customer, then gathers the rest in parallel",
+			name:      "loads the customer, gathers the rest in parallel, saves the report, then audits the run",
 			delays:    delays(200, 300, 250, 400),
 			saveDelay: ms(500),
 			wantReport: report.Report{
 				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
 			},
-			wantEvents: []timeline.Event{
+			wantAudit: report.AuditOK,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				ev(ms(200), scenario.StepLoadCustomer, timeline.KindDone),
 				ev(ms(200), scenario.StepOrders, timeline.KindStart),
@@ -148,42 +182,89 @@ func TestGenerate(t *testing.T) {
 				ev(ms(600), scenario.StepRecommendations, timeline.KindDone),
 				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(1100), scenario.StepSaveReport, timeline.KindDone),
-			},
+			}, audited(ms(1100), ms(1100))),
 		},
 		{
-			name:    "a failure loading the customer skips the rest",
-			store:   fakeStore{err: errBoom},
-			delays:  delays(100, 300, 300, 300),
-			wantErr: errBoom,
-			wantEvents: []timeline.Event{
+			name:      "a failure loading the customer skips the rest, and is audited",
+			store:     fakeStore{err: errBoom},
+			delays:    delays(100, 300, 300, 300),
+			wantErr:   errBoom,
+			wantAudit: report.AuditFailed,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				{Elapsed: ms(100), Layer: timeline.LayerApp, Step: string(scenario.StepLoadCustomer), Kind: timeline.KindError, Err: "boom"},
-			},
+			}, audited(ms(100), ms(100))),
 		},
 		{
 			name:        "cancelling while loading the customer never starts the rest",
 			delays:      delays(10_000, 300, 300, 300),
 			cancelAfter: ms(1500),
 			wantErr:     context.Canceled,
-			wantEvents: []timeline.Event{
+			wantAudit:   report.AuditCancelled,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				cleanedUp(ms(1500), "context canceled", "client went away"),
 				cancelled(ms(1500), scenario.StepLoadCustomer, "client went away"),
-			},
+			}, audited(ms(1500), ms(1500))),
 		},
 		{
 			name:        "cancelling during the parallel queries stops all three at once",
 			delays:      delays(200, 10_000, 10_000, 10_000),
 			cancelAfter: ms(1500),
 			wantErr:     context.Canceled,
-			wantEvents: []timeline.Event{
+			wantAudit:   report.AuditCancelled,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				ev(ms(200), scenario.StepLoadCustomer, timeline.KindDone),
 				ev(ms(200), scenario.StepOrders, timeline.KindStart),
 				ev(ms(200), scenario.StepPayments, timeline.KindStart),
 				ev(ms(200), scenario.StepRecommendations, timeline.KindStart),
+				cleanedUp(ms(1500), "context canceled", "client went away"),
 				cancelled(ms(1500), scenario.StepOrders, "client went away"),
 				cancelled(ms(1500), scenario.StepPayments, "client went away"),
 				cancelled(ms(1500), scenario.StepRecommendations, "client went away"),
+			}, audited(ms(1500), ms(1500))),
+		},
+		{
+			name:        "the audit is still written after the caller cancels, taking as long as it needs",
+			delays:      delays(200, 10_000, 10_000, 10_000),
+			auditDelay:  ms(1000),
+			cancelAfter: ms(1500),
+			wantErr:     context.Canceled,
+			wantAudit:   report.AuditCancelled,
+			wantEvents: slices.Concat([]timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(200), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(200), scenario.StepOrders, timeline.KindStart),
+				ev(ms(200), scenario.StepPayments, timeline.KindStart),
+				ev(ms(200), scenario.StepRecommendations, timeline.KindStart),
+				cleanedUp(ms(1500), "context canceled", "client went away"),
+				cancelled(ms(1500), scenario.StepOrders, "client went away"),
+				cancelled(ms(1500), scenario.StepPayments, "client went away"),
+				cancelled(ms(1500), scenario.StepRecommendations, "client went away"),
+			}, audited(ms(1500), ms(2500))),
+		},
+		{
+			name:         "an audit that hangs is cut off by its own timeout, without failing the run",
+			delays:       delays(100, 100, 100, 100),
+			auditDelay:   ms(10_000),
+			auditTimeout: ms(1000),
+			wantReport: report.Report{
+				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
+			},
+			wantEvents: []timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(100), scenario.StepOrders, timeline.KindStart),
+				ev(ms(100), scenario.StepPayments, timeline.KindStart),
+				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				ev(ms(200), scenario.StepOrders, timeline.KindDone),
+				ev(ms(200), scenario.StepPayments, timeline.KindDone),
+				ev(ms(200), scenario.StepRecommendations, timeline.KindDone),
+				ev(ms(200), scenario.StepSaveReport, timeline.KindStart),
+				ev(ms(200), scenario.StepSaveReport, timeline.KindDone),
+				detached(ev(ms(200), scenario.StepAudit, timeline.KindStart)),
+				detached(timedOut(ms(1200), scenario.StepAudit, "audit timeout: gave up after 1s")),
 			},
 		},
 		{
@@ -192,7 +273,8 @@ func TestGenerate(t *testing.T) {
 			saveDelay:   ms(5000),
 			cancelAfter: ms(1500),
 			wantErr:     context.Canceled,
-			wantEvents: []timeline.Event{
+			wantAudit:   report.AuditCancelled,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
 				ev(ms(100), scenario.StepOrders, timeline.KindStart),
@@ -202,15 +284,18 @@ func TestGenerate(t *testing.T) {
 				ev(ms(300), scenario.StepPayments, timeline.KindDone),
 				ev(ms(300), scenario.StepRecommendations, timeline.KindDone),
 				ev(ms(300), scenario.StepSaveReport, timeline.KindStart),
+				cleanedUp(ms(1500), "context canceled", "client went away"),
 				cancelled(ms(1500), scenario.StepSaveReport, "client went away"),
-			},
+			}, audited(ms(1500), ms(1500))),
 		},
 		{
-			name:     "one parallel query failing cancels the others, with the failure as the cause",
-			delays:   delays(100, 10_000, 1000, 10_000),
-			failStep: scenario.StepPayments,
-			wantErr:  errInjected,
-			wantEvents: []timeline.Event{
+			// The group's context is cancelled, not the run's: there is nothing for the run's cleanup to do.
+			name:      "one parallel query failing cancels the others, with the failure as the cause",
+			delays:    delays(100, 10_000, 1000, 10_000),
+			failStep:  scenario.StepPayments,
+			wantErr:   errInjected,
+			wantAudit: report.AuditFailed,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
 				ev(ms(100), scenario.StepOrders, timeline.KindStart),
@@ -219,7 +304,7 @@ func TestGenerate(t *testing.T) {
 				{Elapsed: ms(1100), Layer: timeline.LayerApp, Step: string(scenario.StepPayments), Kind: timeline.KindError, Err: "injected failure"},
 				cancelled(ms(1100), scenario.StepOrders, "injected failure"),
 				cancelled(ms(1100), scenario.StepRecommendations, "injected failure"),
-			},
+			}, audited(ms(1100), ms(1100))),
 		},
 		{
 			name:         "an optional query that times out is left out, and the rest of the report is kept",
@@ -229,7 +314,8 @@ func TestGenerate(t *testing.T) {
 				Customer: ada, Orders: orders, Payments: payments,
 				Skipped: []scenario.Step{scenario.StepRecommendations},
 			},
-			wantEvents: []timeline.Event{
+			wantAudit: report.AuditOK,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
 				ev(ms(100), scenario.StepOrders, timeline.KindStart),
@@ -242,14 +328,15 @@ func TestGenerate(t *testing.T) {
 					Message: "optional: continuing without it"},
 				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(600), scenario.StepSaveReport, timeline.KindDone),
-			},
+			}, audited(ms(600), ms(600))),
 		},
 		{
 			name:         "a required query that times out fails the run with the query timeout as the cause",
 			delays:       delays(100, 3000, 150, 200),
 			queryTimeout: ms(500),
 			wantErr:      report.ErrQueryTimeout,
-			wantEvents: []timeline.Event{
+			wantAudit:    report.AuditFailed,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
 				ev(ms(100), scenario.StepOrders, timeline.KindStart),
@@ -258,7 +345,7 @@ func TestGenerate(t *testing.T) {
 				ev(ms(250), scenario.StepPayments, timeline.KindDone),
 				ev(ms(300), scenario.StepRecommendations, timeline.KindDone),
 				timedOut(ms(600), scenario.StepOrders, "query timeout: orders took longer than 500ms"),
-			},
+			}, audited(ms(600), ms(600))),
 		},
 		{
 			name:          "the caller's deadline firing first is not mistaken for a query timeout",
@@ -267,16 +354,18 @@ func TestGenerate(t *testing.T) {
 			callerTimeout: ms(1000),
 			wantErr:       context.DeadlineExceeded,
 			wantNotErr:    report.ErrQueryTimeout,
-			wantEvents: []timeline.Event{
+			wantAudit:     report.AuditCancelled,
+			wantEvents: slices.Concat([]timeline.Event{
 				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
 				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
 				ev(ms(100), scenario.StepOrders, timeline.KindStart),
 				ev(ms(100), scenario.StepPayments, timeline.KindStart),
 				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				cleanedUp(ms(1000), "context deadline exceeded", "request timed out"),
 				timedOut(ms(1000), scenario.StepOrders, "request timed out"),
 				timedOut(ms(1000), scenario.StepPayments, "request timed out"),
 				timedOut(ms(1000), scenario.StepRecommendations, "request timed out"),
-			},
+			}, audited(ms(1000), ms(1000))),
 		},
 	}
 	for _, tc := range tests {
@@ -297,13 +386,16 @@ func TestGenerate(t *testing.T) {
 
 				st := tc.store
 				st.saved = map[string]report.Report{}
+				st.audits = map[string]report.AuditEntry{}
 				knobDelays := maps.Clone(tc.delays)
 				knobDelays[scenario.StepSaveReport] = scenario.Duration(tc.saveDelay)
+				knobDelays[scenario.StepAudit] = scenario.Duration(tc.auditDelay)
 
 				svc := report.NewService(st, hub)
 				got, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1, Knobs: scenario.Knobs{
 					Delays:       knobDelays,
 					QueryTimeout: scenario.Duration(tc.queryTimeout),
+					AuditTimeout: scenario.Duration(tc.auditTimeout),
 					FailStep:     tc.failStep,
 				}})
 
@@ -323,9 +415,33 @@ func TestGenerate(t *testing.T) {
 				if !reflect.DeepEqual(st.saved, wantSaved) {
 					t.Errorf("saved reports = %+v, want %+v", st.saved, wantSaved)
 				}
+				assertAudit(t, st.audits, tc.wantAudit, err, context.Cause(ctx))
 				assertEvents(t, run, tc.wantEvents)
 			})
 		})
+	}
+}
+
+// assertAudit checks the run's audit entry: its outcome, and that it records the error, or for a cancelled
+// run the cause.
+func assertAudit(t *testing.T, audits map[string]report.AuditEntry, outcome report.AuditOutcome, err, cause error) {
+	t.Helper()
+	got, ok := audits["run-1"]
+	if outcome == "" {
+		if ok {
+			t.Errorf("audit entry = %+v, want none written", got)
+		}
+		return
+	}
+	want := report.AuditEntry{RunID: "run-1", CustomerID: 1, Outcome: outcome}
+	switch outcome {
+	case report.AuditFailed:
+		want.Detail = err.Error()
+	case report.AuditCancelled:
+		want.Detail = cause.Error()
+	}
+	if got != want {
+		t.Errorf("audit entry = %+v, want %+v", got, want)
 	}
 }
 
@@ -352,7 +468,11 @@ func assertEvents(t *testing.T, run *timeline.Run, want []timeline.Event) {
 func format(events []timeline.Event) string {
 	var s string
 	for _, e := range events {
-		s += "  " + e.Elapsed.String() + " " + e.Step + " " + string(e.Kind) + " " + e.Err + " " + e.Cause + " " + e.Message + "\n"
+		s += "  " + e.Elapsed.String() + " " + e.Step + " " + string(e.Kind) + " " + e.Err + " " + e.Cause + " " + e.Message
+		if e.Detached {
+			s += " (detached)"
+		}
+		s += "\n"
 	}
 	return s
 }

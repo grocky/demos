@@ -59,6 +59,7 @@ func TestScenarios(t *testing.T) {
 			checkNoOrphanedWork(t, events)
 			checkNothingLeftRunning(t, st)
 			checkSaved(t, sc.Expect, st, runID)
+			checkAudited(t, st, runID, events)
 		})
 	}
 }
@@ -105,12 +106,13 @@ func checkOutcome(t *testing.T, want scenario.Expectation, result *web.RunLine, 
 	}
 }
 
-// checkSteps compares how each app-layer step ended with the expectation.
+// checkSteps compares how each app-layer step ended with the expectation. The audit is checked on its own,
+// by checkAudited: every run has one.
 func checkSteps(t *testing.T, want scenario.Expectation, events []timeline.Event) {
 	t.Helper()
 	var done, cancelled, failed []scenario.Step
 	for _, e := range events {
-		if e.Layer != timeline.LayerApp {
+		if e.Layer != timeline.LayerApp || e.Step == string(scenario.StepAudit) {
 			continue
 		}
 		switch e.Kind {
@@ -171,6 +173,24 @@ func checkSaved(t *testing.T, want scenario.Expectation, st *store.Store, runID 
 	}
 	if !want.Saved && rows > 0 {
 		t.Errorf("%d report rows saved for run %s, want none", rows, runID)
+	}
+}
+
+// checkAudited confirms the run wrote exactly one audit entry, however it ended, and that the audit ran as
+// detached work: cut off from the run's cancellation on purpose.
+func checkAudited(t *testing.T, st *store.Store, runID string, events []timeline.Event) {
+	t.Helper()
+	entries, err := st.AuditEntries(t.Context(), runID)
+	if err != nil {
+		t.Fatalf("AuditEntries(%s) error = %v", runID, err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("run %s has %d audit entries, want 1: %+v", runID, len(entries), entries)
+	}
+	for _, e := range events {
+		if e.Step == string(scenario.StepAudit) && !e.Detached {
+			t.Errorf("audit event not marked detached: %+v", e)
+		}
 	}
 }
 

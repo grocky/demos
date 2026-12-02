@@ -26,6 +26,9 @@ const (
 	// StepAudit records how the run ended. It runs detached from the run's cancellation, so it happens
 	// however the run ends.
 	StepAudit Step = "audit"
+	// StepCleanup is not a query: it is the cleanup the app registers with context.AfterFunc, which runs
+	// only if the run is cancelled.
+	StepCleanup Step = "cleanup"
 )
 
 // Duration is a time.Duration that reads and writes as a Go duration string ("1.5s") in JSON, so knobs are
@@ -58,6 +61,9 @@ type Knobs struct {
 	RequestTimeout Duration `json:"requestTimeout,omitempty"`
 	// QueryTimeout bounds each step of the report on its own. Zero means no per-step timeout.
 	QueryTimeout Duration `json:"queryTimeout,omitempty"`
+	// AuditTimeout bounds the audit write, which is detached from the run's own cancellation. Zero means the
+	// service's default.
+	AuditTimeout Duration `json:"auditTimeout,omitempty"`
 	// Delays is how long each step's database query sleeps on the Postgres server.
 	Delays map[Step]Duration `json:"delays,omitempty"`
 	// FailStep names a step whose query raises an error on the database server after its delay.

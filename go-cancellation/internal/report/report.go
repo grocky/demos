@@ -17,6 +17,13 @@ import (
 // ErrQueryTimeout is the cause recorded when a single step of a report runs out of its own time.
 var ErrQueryTimeout = errors.New("query timeout")
 
+// errAuditTimeout is the cause recorded when the audit write runs out of its own time.
+var errAuditTimeout = errors.New("audit timeout")
+
+// defaultAuditTimeout bounds the audit write when the knobs do not. Being detached from the run's
+// cancellation, the audit has nothing else to stop it from hanging.
+const defaultAuditTimeout = 5 * time.Second
+
 // Customer is the subject of a report.
 type Customer struct {
 	ID   int64  `json:"id"`
@@ -87,6 +94,8 @@ type Store interface {
 	Recommendations(ctx context.Context, customerID int64, q Query) ([]Product, error)
 	// SaveReport stores r as the report of run runID, all or nothing.
 	SaveReport(ctx context.Context, runID string, r Report, q Query) error
+	// WriteAudit records how a run ended.
+	WriteAudit(ctx context.Context, e AuditEntry, q Query) error
 }
 
 // Request asks for one report.
@@ -109,9 +118,64 @@ func NewService(store Store, hub *timeline.Hub) *Service {
 }
 
 // Generate builds the report for req.CustomerID: it loads the customer, gathers their orders, payments and
-// recommendations in parallel, then saves the report under req.RunID. It stops as soon as ctx is cancelled and returns an error wrapping
-// ctx.Err().
+// recommendations in parallel, then saves the report under req.RunID. It stops as soon as ctx is cancelled
+// and returns an error wrapping ctx.Err(). However the run ends, it is audited.
 func (s *Service) Generate(ctx context.Context, req Request) (Report, error) {
+	defer s.cleanupOnCancel(ctx)()
+	rep, err := s.generate(ctx, req)
+	s.audit(ctx, req, err)
+	return rep, err
+}
+
+// cleanupOnCancel registers cleanup that runs the moment ctx is cancelled, in its own goroutine, without
+// waiting for the steps in flight to notice. The returned function deregisters it; if it has already
+// started, it waits for it to finish, so the cleanup never outlives the run.
+func (s *Service) cleanupOnCancel(ctx context.Context) (stop func()) {
+	done := make(chan struct{})
+	stopCleanup := context.AfterFunc(ctx, func() {
+		defer close(done)
+		e := timeline.Event{Layer: timeline.LayerApp, Step: string(scenario.StepCleanup), Kind: timeline.KindInfo,
+			Err: ctx.Err().Error(), Message: "context.AfterFunc: ran on cancel, without waiting for the steps in flight"}
+		if cause := context.Cause(ctx); cause != ctx.Err() {
+			e.Cause = cause.Error()
+		}
+		// Cleanup runs because the caller has gone: it is meant to outlive the caller.
+		s.hub.Emit(timeline.WithDetached(ctx), e)
+	})
+	return func() {
+		if !stopCleanup() {
+			<-done
+		}
+	}
+}
+
+// audit records how the run ended. The entry must be written however the run ended, cancelled included,
+// so it runs under WithoutCancel: it keeps ctx's values (the run ID) but not its cancellation. In exchange it
+// gets its own timeout, so it cannot hang. A failed audit is on the timeline but does not change the run's
+// result.
+func (s *Service) audit(ctx context.Context, req Request, runErr error) {
+	entry := AuditEntry{RunID: req.RunID, CustomerID: req.CustomerID, Outcome: AuditOK}
+	switch {
+	case runErr == nil:
+	case ctx.Err() != nil:
+		entry.Outcome, entry.Detail = AuditCancelled, context.Cause(ctx).Error()
+	default:
+		entry.Outcome, entry.Detail = AuditFailed, runErr.Error()
+	}
+
+	timeout := req.Knobs.AuditTimeout.Std()
+	if timeout == 0 {
+		timeout = defaultAuditTimeout
+	}
+	auditCtx, cancel := context.WithTimeoutCause(timeline.WithDetached(context.WithoutCancel(ctx)), timeout,
+		fmt.Errorf("%w: gave up after %s", errAuditTimeout, timeout))
+	defer cancel()
+	_, _ = runStep(auditCtx, s, scenario.StepAudit, req.Knobs, func(ctx context.Context, q Query) (struct{}, error) {
+		return struct{}{}, s.store.WriteAudit(ctx, entry, q)
+	})
+}
+
+func (s *Service) generate(ctx context.Context, req Request) (Report, error) {
 	id := req.CustomerID
 	c, err := runStep(ctx, s, scenario.StepLoadCustomer, req.Knobs, func(ctx context.Context, q Query) (Customer, error) {
 		return s.store.LoadCustomer(ctx, id, q)
