@@ -1,0 +1,103 @@
+// Package scenario defines the knobs that shape a demo run and the catalog of named presets. The UI and the
+// CLI both start runs from this catalog, optionally overriding individual knobs.
+package scenario
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"time"
+)
+
+// ErrInvalidKnobs is returned when knob overrides cannot be applied.
+var ErrInvalidKnobs = errors.New("invalid knobs")
+
+// Step names a unit of work in the report the app generates.
+type Step string
+
+const (
+	StepLoadCustomer Step = "load-customer"
+)
+
+// Duration is a time.Duration that reads and writes as a Go duration string ("1.5s") in JSON, so knobs are
+// readable in the UI, the CLI and the API.
+type Duration time.Duration
+
+// Std returns d as a time.Duration.
+func (d Duration) Std() time.Duration { return time.Duration(d) }
+
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("duration must be a string such as \"1.5s\": %w", err)
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// Knobs shape a single run. The zero value is a run with no delays and no timeouts.
+type Knobs struct {
+	// RequestTimeout bounds the whole run on the server. Zero means no server-side timeout.
+	RequestTimeout Duration `json:"requestTimeout,omitempty"`
+	// Delays is how long each step's database query sleeps on the Postgres server.
+	Delays map[Step]Duration `json:"delays,omitempty"`
+}
+
+// WithOverrides returns a copy of k with the knobs present in raw (a JSON object) replaced. Empty or null raw
+// returns an unchanged copy. Unknown knob names are rejected so that typos fail loudly during a demo.
+func (k Knobs) WithOverrides(raw json.RawMessage) (Knobs, error) {
+	out := k
+	out.Delays = maps.Clone(k.Delays)
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return out, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		return Knobs{}, fmt.Errorf("%w: %v", ErrInvalidKnobs, err)
+	}
+	return out, nil
+}
+
+// Scenario is a named preset of knobs that demonstrates one kind of cancellation.
+type Scenario struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Knobs       Knobs  `json:"knobs"`
+}
+
+// Catalog returns every scenario, in the order a presenter would run them. Each call returns fresh values, so
+// callers may modify what they get back.
+func Catalog() []Scenario {
+	return []Scenario{
+		{
+			Name:        "happy-path",
+			Description: "Baseline: every step finishes quickly and nothing is cancelled.",
+			Knobs: Knobs{
+				Delays: map[Step]Duration{
+					StepLoadCustomer: Duration(200 * time.Millisecond),
+				},
+			},
+		},
+	}
+}
+
+// Find returns the scenario with the given name.
+func Find(name string) (Scenario, bool) {
+	for _, s := range Catalog() {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return Scenario{}, false
+}

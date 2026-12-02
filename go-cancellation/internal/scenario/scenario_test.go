@@ -1,0 +1,166 @@
+package scenario_test
+
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
+)
+
+func TestCatalogIsWellFormed(t *testing.T) {
+	t.Parallel()
+	seen := map[string]bool{}
+	for _, s := range scenario.Catalog() {
+		if s.Name == "" || s.Description == "" {
+			t.Errorf("scenario %+v: name and description are required", s)
+		}
+		if seen[s.Name] {
+			t.Errorf("scenario name %q is used more than once", s.Name)
+		}
+		seen[s.Name] = true
+	}
+	if !seen["happy-path"] {
+		t.Errorf("catalog has no happy-path scenario")
+	}
+}
+
+func TestFind(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		lookup string
+		wantOK bool
+	}{
+		{name: "known", lookup: "happy-path", wantOK: true},
+		{name: "unknown", lookup: "no-such-scenario", wantOK: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := scenario.Find(tc.lookup)
+			if ok != tc.wantOK {
+				t.Fatalf("Find(%q) found = %v, want %v", tc.lookup, ok, tc.wantOK)
+			}
+			if ok && got.Name != tc.lookup {
+				t.Errorf("Find(%q).Name = %q, want %q", tc.lookup, got.Name, tc.lookup)
+			}
+		})
+	}
+}
+
+func TestDurationJSON(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		input   string
+		want    time.Duration
+		wantErr bool
+	}{
+		{name: "go duration string", input: `"1.5s"`, want: 1500 * time.Millisecond},
+		{name: "milliseconds", input: `"250ms"`, want: 250 * time.Millisecond},
+		{name: "zero", input: `"0s"`, want: 0},
+		{name: "not a duration", input: `"soon"`, wantErr: true},
+		{name: "bare number", input: `1500`, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got scenario.Duration
+			err := json.Unmarshal([]byte(tc.input), &got)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Unmarshal(%s) error = %v, want error %v", tc.input, err, tc.wantErr)
+			}
+			if err == nil && got.Std() != tc.want {
+				t.Errorf("Unmarshal(%s) = %v, want %v", tc.input, got.Std(), tc.want)
+			}
+		})
+	}
+
+	out, err := json.Marshal(scenario.Duration(1500 * time.Millisecond))
+	if err != nil {
+		t.Fatalf("Marshal(1.5s) error = %v", err)
+	}
+	if string(out) != `"1.5s"` {
+		t.Errorf("Marshal(1.5s) = %s, want %q", out, "1.5s")
+	}
+}
+
+func TestKnobsWithOverrides(t *testing.T) {
+	t.Parallel()
+	base := scenario.Knobs{
+		RequestTimeout: scenario.Duration(5 * time.Second),
+		Delays: map[scenario.Step]scenario.Duration{
+			scenario.StepLoadCustomer: scenario.Duration(100 * time.Millisecond),
+		},
+	}
+
+	tests := []struct {
+		name      string
+		overrides string
+		want      scenario.Knobs
+		wantErr   error
+	}{
+		{
+			name:      "no overrides keeps the preset",
+			overrides: ``,
+			want:      base,
+		},
+		{
+			name:      "null keeps the preset",
+			overrides: `null`,
+			want:      base,
+		},
+		{
+			name:      "overrides a scalar and keeps the rest",
+			overrides: `{"requestTimeout": "2s"}`,
+			want: scenario.Knobs{
+				RequestTimeout: scenario.Duration(2 * time.Second),
+				Delays:         base.Delays,
+			},
+		},
+		{
+			name:      "overrides one delay",
+			overrides: `{"delays": {"load-customer": "3s"}}`,
+			want: scenario.Knobs{
+				RequestTimeout: base.RequestTimeout,
+				Delays: map[scenario.Step]scenario.Duration{
+					scenario.StepLoadCustomer: scenario.Duration(3 * time.Second),
+				},
+			},
+		},
+		{
+			name:      "rejects unknown knobs",
+			overrides: `{"requestTimout": "2s"}`,
+			wantErr:   scenario.ErrInvalidKnobs,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := base.WithOverrides(json.RawMessage(tc.overrides))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("WithOverrides(%s) error = %v, want %v", tc.overrides, err, tc.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if got.RequestTimeout != tc.want.RequestTimeout {
+				t.Errorf("WithOverrides(%s).RequestTimeout = %v, want %v", tc.overrides, got.RequestTimeout.Std(), tc.want.RequestTimeout.Std())
+			}
+			if len(got.Delays) != len(tc.want.Delays) {
+				t.Fatalf("WithOverrides(%s).Delays = %v, want %v", tc.overrides, got.Delays, tc.want.Delays)
+			}
+			for step, d := range tc.want.Delays {
+				if got.Delays[step] != d {
+					t.Errorf("WithOverrides(%s).Delays[%s] = %v, want %v", tc.overrides, step, got.Delays[step].Std(), d.Std())
+				}
+			}
+		})
+	}
+
+	if base.Delays[scenario.StepLoadCustomer] != scenario.Duration(100*time.Millisecond) {
+		t.Errorf("WithOverrides mutated the preset's delays: %v", base.Delays)
+	}
+}
