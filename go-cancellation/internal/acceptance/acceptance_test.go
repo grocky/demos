@@ -59,7 +59,8 @@ func TestScenarios(t *testing.T) {
 			checkNoOrphanedWork(t, events)
 			checkNothingLeftRunning(t, st)
 			checkSaved(t, sc.Expect, st, runID)
-			checkAudited(t, st, runID, events)
+			checkAudited(t, st, runID, events, ctx.Err() != nil)
+			checkCleanedUp(t, sc.Expect, events)
 		})
 	}
 }
@@ -177,8 +178,9 @@ func checkSaved(t *testing.T, want scenario.Expectation, st *store.Store, runID 
 }
 
 // checkAudited confirms the run wrote exactly one audit entry, however it ended, and that the audit ran as
-// detached work: cut off from the run's cancellation on purpose.
-func checkAudited(t *testing.T, st *store.Store, runID string, events []timeline.Event) {
+// detached work: cut off from the run's cancellation on purpose. If the client hung up, the audit must have
+// finished after the server saw it go.
+func checkAudited(t *testing.T, st *store.Store, runID string, events []timeline.Event, clientCancelled bool) {
 	t.Helper()
 	entries, err := st.AuditEntries(t.Context(), runID)
 	if err != nil {
@@ -187,10 +189,39 @@ func checkAudited(t *testing.T, st *store.Store, runID string, events []timeline
 	if len(entries) != 1 {
 		t.Errorf("run %s has %d audit entries, want 1: %+v", runID, len(entries), entries)
 	}
-	for _, e := range events {
+	clientLeft, audited := -1, -1
+	for i, e := range events {
 		if e.Step == string(scenario.StepAudit) && !e.Detached {
 			t.Errorf("audit event not marked detached: %+v", e)
 		}
+		switch {
+		case e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindCancelled:
+			clientLeft = i
+		case e.Layer == timeline.LayerApp && e.Step == string(scenario.StepAudit) && e.Kind == timeline.KindDone:
+			audited = i
+		}
+	}
+	if clientCancelled && (clientLeft < 0 || audited < clientLeft) {
+		t.Errorf("audit finished at event %d, the server saw the client leave at event %d: want the audit after", audited, clientLeft)
+	}
+}
+
+// checkCleanedUp confirms the AfterFunc cleanup ran exactly once if the run was cancelled, and not at all
+// otherwise.
+func checkCleanedUp(t *testing.T, want scenario.Expectation, events []timeline.Event) {
+	t.Helper()
+	n := 0
+	for _, e := range events {
+		if e.Step == string(scenario.StepCleanup) {
+			n++
+		}
+	}
+	wantN := 0
+	if want.CleanedUp {
+		wantN = 1
+	}
+	if n != wantN {
+		t.Errorf("AfterFunc cleanup ran %d times, want %d", n, wantN)
 	}
 }
 

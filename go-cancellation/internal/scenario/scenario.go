@@ -114,6 +114,9 @@ type Expectation struct {
 	// Saved says whether the report is in the database once the run is over. A run that does not save it
 	// must leave none of it behind.
 	Saved bool `json:"saved,omitempty"`
+	// CleanedUp says whether the cleanup registered with context.AfterFunc runs. It runs exactly once when
+	// the run is cancelled, and never otherwise.
+	CleanedUp bool `json:"cleanedUp,omitempty"`
 }
 
 // Scenario is a named preset of knobs that demonstrates one kind of cancellation.
@@ -165,6 +168,7 @@ func Catalog() []Scenario {
 				Outcome:   OutcomeClientCancelled,
 				Done:      []Step{StepLoadCustomer},
 				Cancelled: fanOutSteps,
+				CleanedUp: true,
 			},
 		},
 		{
@@ -185,6 +189,7 @@ func Catalog() []Scenario {
 				Done:      []Step{StepLoadCustomer},
 				Cancelled: fanOutSteps,
 				Cause:     "request timeout",
+				CleanedUp: true,
 			},
 		},
 		{
@@ -251,6 +256,31 @@ func Catalog() []Scenario {
 				Outcome:   OutcomeClientCancelled,
 				Done:      fanOutAndLoad,
 				Cancelled: []Step{StepSaveReport},
+				CleanedUp: true,
+			},
+		},
+		{
+			Name: "detached-audit",
+			Description: "The client gives up during the parallel queries, yet the run is still audited. The " +
+				"audit runs under WithoutCancel, so it keeps the run's values but not its cancellation, and " +
+				"its own timeout stops it from hanging. It finishes a second after the client left; the " +
+				"server waits for it before the run is finished.",
+			Knobs: Knobs{
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(10 * time.Second),
+					StepPayments:        Duration(10 * time.Second),
+					StepRecommendations: Duration(10 * time.Second),
+					StepAudit:           Duration(1 * time.Second),
+				},
+				AuditTimeout:      Duration(3 * time.Second),
+				ClientCancelAfter: Duration(1500 * time.Millisecond),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      []Step{StepLoadCustomer},
+				Cancelled: fanOutSteps,
+				CleanedUp: true,
 			},
 		},
 	}

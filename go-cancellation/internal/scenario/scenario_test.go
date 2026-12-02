@@ -24,7 +24,7 @@ func TestCatalogIsWellFormed(t *testing.T) {
 		}
 		seen[s.Name] = true
 	}
-	for _, name := range []string{"happy-path", "client-abort", "request-timeout", "query-timeout-fallback", "fan-out-fail-fast", "rollback-on-cancel"} {
+	for _, name := range []string{"happy-path", "client-abort", "request-timeout", "query-timeout-fallback", "fan-out-fail-fast", "rollback-on-cancel", "detached-audit"} {
 		if !seen[name] {
 			t.Errorf("catalog has no %s scenario", name)
 		}

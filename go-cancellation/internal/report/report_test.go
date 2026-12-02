@@ -476,3 +476,27 @@ func format(events []timeline.Event) string {
 	}
 	return s
 }
+
+func TestCleanupDoesNotRunWhenTheContextEndsAfterTheRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hub := timeline.NewHub(10)
+		run := hub.StartRun("run-1")
+		ctx, cancel := context.WithCancel(timeline.WithRunID(t.Context(), "run-1"))
+		st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}}
+
+		if _, err := report.NewService(st, hub).Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1}); err != nil {
+			t.Fatalf("Generate() error = %v", err)
+		}
+		// An HTTP server cancels the request context once the handler returns: that is not the run being
+		// cancelled, and must not trigger its cleanup.
+		cancel()
+		synctest.Wait()
+
+		events, _ := run.Since(0)
+		for _, e := range events {
+			if e.Step == string(scenario.StepCleanup) {
+				t.Errorf("cleanup ran after a successful run: %+v", e)
+			}
+		}
+	})
+}
