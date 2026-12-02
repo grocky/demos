@@ -32,7 +32,7 @@ func TestScenarios(t *testing.T) {
 	for _, sc := range scenario.Catalog() {
 		t.Run(sc.Name, func(t *testing.T) {
 			t.Parallel()
-			st, hub, c := startServer(t, dbURL, "canceldemo-acceptance-"+sc.Name)
+			st, svc, hub, c := startServer(t, dbURL, "canceldemo-acceptance-"+sc.Name)
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -72,7 +72,10 @@ func TestScenarios(t *testing.T) {
 				}
 			}
 			// Read the timeline from the hub, not the API: after a shutdown there is no server to ask.
-			events := waitForFinish(t, hub, runID)
+			waitForFinish(t, hub, runID)
+			// Background work the run started may still be going: its owner waits for it.
+			svc.Wait()
+			events, _ := mustRun(t, hub, runID).Since(0)
 
 			checkOutcome(t, sc.Expect, result, hungUp)
 			checkSteps(t, sc.Expect, events)
@@ -81,6 +84,7 @@ func TestScenarios(t *testing.T) {
 			checkSaved(t, sc.Expect, st, runID)
 			checkAudited(t, st, runID, events, hungUp)
 			checkCleanedUp(t, sc.Expect, events)
+			checkNotified(t, sc.Expect, st, runID)
 			if sc.Knobs.ShutdownServerAfter > 0 {
 				checkDrainedBeforeCancelling(t, events)
 			}
@@ -93,7 +97,7 @@ const drainTimeout = time.Second
 
 // startServer serves the real layers the way `canceldemo serve --allow-shutdown` does, with a store whose
 // connections carry appName so this scenario's pg_stat_activity checks only see its own queries.
-func startServer(t *testing.T, dbURL, appName string) (*store.Store, *timeline.Hub, *client.Client) {
+func startServer(t *testing.T, dbURL, appName string) (*store.Store, *report.Service, *timeline.Hub, *client.Client) {
 	t.Helper()
 	hub := timeline.NewHub(10)
 	st, err := store.Open(t.Context(), dbURL, store.Options{ApplicationName: appName}, hub)
@@ -106,7 +110,8 @@ func startServer(t *testing.T, dbURL, appName string) (*store.Store, *timeline.H
 	if err != nil {
 		t.Fatalf("net.Listen() error = %v", err)
 	}
-	ws := web.NewServer(report.NewService(st, hub), st, hub, slog.New(slog.DiscardHandler))
+	svc := report.NewService(st, hub)
+	ws := web.NewServer(svc, st, hub, slog.New(slog.DiscardHandler))
 	ctx, stop := context.WithCancel(t.Context())
 	served := make(chan error, 1)
 	go func() { served <- ws.Serve(ctx, l, web.ServeOptions{DrainTimeout: drainTimeout, AllowShutdown: true}) }()
@@ -116,21 +121,28 @@ func startServer(t *testing.T, dbURL, appName string) (*store.Store, *timeline.H
 			t.Errorf("Serve() error = %v", err)
 		}
 	})
-	return st, hub, client.New("http://"+l.Addr().String(), &http.Client{})
+	return st, svc, hub, client.New("http://"+l.Addr().String(), &http.Client{})
 }
 
-// waitForFinish waits for the run's finished event and returns its whole timeline.
-func waitForFinish(t *testing.T, hub *timeline.Hub, runID string) []timeline.Event {
+func mustRun(t *testing.T, hub *timeline.Hub, runID string) *timeline.Run {
 	t.Helper()
 	run, ok := hub.Run(runID)
 	if !ok {
 		t.Fatalf("hub has no run %s", runID)
 	}
+	return run
+}
+
+// waitForFinish waits for the run's finished event: the request is over. Background work it started may
+// still report afterwards.
+func waitForFinish(t *testing.T, hub *timeline.Hub, runID string) {
+	t.Helper()
+	run := mustRun(t, hub, runID)
 	timeout := time.After(30 * time.Second)
 	for {
 		events, changed := run.Since(0)
-		if n := len(events); n > 0 && events[n-1].Kind == timeline.KindFinished {
-			return events
+		if slices.ContainsFunc(events, func(e timeline.Event) bool { return e.Kind == timeline.KindFinished }) {
+			return
 		}
 		select {
 		case <-changed:
@@ -335,6 +347,18 @@ func checkCleanedUp(t *testing.T, want scenario.Expectation, events []timeline.E
 	}
 	if n != wantN {
 		t.Errorf("AfterFunc cleanup ran %d times, want %d", n, wantN)
+	}
+}
+
+// checkNotified confirms the customer was notified if, and only if, the scenario says so.
+func checkNotified(t *testing.T, want scenario.Expectation, st *store.Store, runID string) {
+	t.Helper()
+	sent, err := st.Notifications(t.Context(), runID)
+	if err != nil {
+		t.Fatalf("Notifications(%s) error = %v", runID, err)
+	}
+	if want.Notified != (sent == 1) {
+		t.Errorf("run %s sent %d notifications, want notified: %v", runID, sent, want.Notified)
 	}
 }
 

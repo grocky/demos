@@ -194,6 +194,9 @@ type Expectation struct {
 	// CleanedUp says whether the cleanup registered with context.AfterFunc runs. It runs exactly once when
 	// the run is cancelled, and never otherwise.
 	CleanedUp bool `json:"cleanedUp,omitempty"`
+	// Notified says whether the customer is told their report is ready, by work the app starts in the
+	// background once it has saved the report.
+	Notified bool `json:"notified,omitempty"`
 	// Orphaned says the run leaves orphaned work: work that carried on after its caller had gone. Only the
 	// scenarios that show a mistake expect it.
 	Orphaned bool `json:"orphaned,omitempty"`
@@ -211,7 +214,7 @@ type Scenario struct {
 }
 
 var (
-	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepSaveReport}
+	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepSaveReport, StepNotify}
 	fanOutSteps = []Step{StepOrders, StepPayments, StepRecommendations}
 	// fanOutAndLoad is every step that reads: all but saving the report.
 	fanOutAndLoad = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations}
@@ -232,7 +235,7 @@ func Catalog() []Scenario {
 					StepRecommendations: Duration(400 * time.Millisecond),
 				},
 			},
-			Expect: Expectation{Outcome: OutcomeReport, Done: allSteps, Saved: true},
+			Expect: Expectation{Outcome: OutcomeReport, Done: allSteps, Saved: true, Notified: true},
 		},
 		{
 			Name: "client-abort",
@@ -364,6 +367,7 @@ func Catalog() []Scenario {
 				Outcome:       OutcomeClientCancelled,
 				Done:          allSteps,
 				Saved:         true,
+				Notified:      true,
 				CleanedUp:     true,
 				Orphaned:      true,
 				OutliveClient: []Step{StepOrders},
@@ -388,6 +392,7 @@ func Catalog() []Scenario {
 				Outcome:       OutcomeClientCancelled,
 				Done:          allSteps,
 				Saved:         true,
+				Notified:      true,
 				CleanedUp:     true,
 				Orphaned:      true,
 				OutliveClient: []Step{StepOrders},
@@ -431,11 +436,12 @@ func Catalog() []Scenario {
 			},
 			Expect: Expectation{
 				Outcome:   OutcomeReport,
-				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepSaveReport},
+				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepSaveReport, StepNotify},
 				Cancelled: []Step{StepRecommendations},
 				Cause:     "query timeout",
 				Skipped:   []Step{StepRecommendations},
 				Saved:     true,
+				Notified:  true,
 			},
 		},
 		{

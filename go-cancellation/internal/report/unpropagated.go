@@ -19,3 +19,12 @@ func dropContext(ctx context.Context) context.Context {
 	// In real code they would be lost too, along with trace IDs and request-scoped loggers.
 	return timeline.WithTagsOf(context.Background(), ctx)
 }
+
+// backgroundOnRequestContext is the mistake the request-ctx-in-background scenario shows: work that must
+// outlive the request is handed the request's own context. It even has a timeout, so it looks careful. But
+// an HTTP server cancels the request's context when the handler returns, which is right after this work is
+// started, so it is cancelled before it can finish. The fix, in notifyInBackground, is one call:
+// context.WithoutCancel.
+func backgroundOnRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, notifyTimeout)
+}

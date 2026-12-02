@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -23,6 +24,9 @@ var errAuditTimeout = errors.New("audit timeout")
 // defaultAuditTimeout bounds the audit write when the knobs do not. Being detached from the run's
 // cancellation, the audit has nothing else to stop it from hanging.
 const defaultAuditTimeout = 5 * time.Second
+
+// notifyTimeout bounds the background notification, which nothing else can stop once the request is over.
+const notifyTimeout = 5 * time.Second
 
 // Customer is the subject of a report.
 type Customer struct {
@@ -97,6 +101,8 @@ type Store interface {
 	Recommendations(ctx context.Context, customerID int64, q Query) ([]Product, error)
 	// SaveReport stores r as the report of run runID, all or nothing.
 	SaveReport(ctx context.Context, runID string, r Report, q Query) error
+	// Notify tells the customer their report is ready.
+	Notify(ctx context.Context, runID string, customerID int64, q Query) error
 	// WriteAudit records how a run ended.
 	WriteAudit(ctx context.Context, e AuditEntry, q Query) error
 }
@@ -113,6 +119,8 @@ type Request struct {
 type Service struct {
 	store Store
 	hub   *timeline.Hub
+
+	background sync.WaitGroup // work started for a run that outlives its request
 }
 
 // NewService returns a Service that reads from store and records what it does in hub.
@@ -127,7 +135,38 @@ func (s *Service) Generate(ctx context.Context, req Request) (Report, error) {
 	defer s.cleanupOnCancel(ctx)()
 	rep, err := s.generate(ctx, req)
 	s.audit(ctx, req, err)
+	if err == nil {
+		s.notifyInBackground(ctx, req)
+	}
 	return rep, err
+}
+
+// Wait waits for the background work the service has started, such as notifications. Whoever owns the
+// service calls it before shutting down, so that work is finished rather than cut off.
+func (s *Service) Wait() { s.background.Wait() }
+
+// notifyInBackground tells the customer their report is ready, without making the caller wait for it. The
+// work must outlive the request, so it runs under WithoutCancel: it keeps ctx's values but not its
+// cancellation. In exchange it gets its own timeout, and the Service owns the goroutine: Wait waits for it.
+func (s *Service) notifyInBackground(ctx context.Context, req Request) {
+	var bgCtx context.Context
+	var cancel context.CancelFunc
+	if req.Knobs.ModeAt(scenario.BoundaryAppBackground) == scenario.ModeRequestCtx {
+		bgCtx, cancel = backgroundOnRequestContext(ctx)
+	} else {
+		bgCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), notifyTimeout)
+	}
+	// Either way the work is meant to outlive the caller; only its cancellation differs.
+	bgCtx = timeline.WithDetached(bgCtx)
+
+	s.background.Add(1)
+	go func() {
+		defer s.background.Done()
+		defer cancel()
+		_, _ = runStep(bgCtx, s, scenario.StepNotify, req.Knobs, func(ctx context.Context, q Query) (struct{}, error) {
+			return struct{}{}, s.store.Notify(ctx, req.RunID, req.CustomerID, q)
+		})
+	}()
 }
 
 // cleanupOnCancel registers cleanup that runs the moment ctx is cancelled, in its own goroutine, without

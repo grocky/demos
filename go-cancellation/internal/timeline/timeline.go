@@ -28,7 +28,8 @@ const (
 	KindCancelled Kind = "cancelled"
 	KindError     Kind = "error"
 	KindInfo      Kind = "info"
-	// KindFinished is always a run's last event: all of its work has stopped.
+	// KindFinished ends a run's request: all of the work the request waits for has stopped. Detached work
+	// it started in the background may still report afterwards.
 	KindFinished Kind = "finished"
 )
 

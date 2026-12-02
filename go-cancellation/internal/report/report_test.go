@@ -7,6 +7,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,6 +23,9 @@ type fakeStore struct {
 	err    error                        // returned by LoadCustomer after its delay
 	saved  map[string]report.Report     // reports saved, by run ID
 	audits map[string]report.AuditEntry // audit entries written, by run ID
+	// notified records the runs whose customer was notified. A sync.Map, because notifications are sent from
+	// the service's background goroutines.
+	notified *sync.Map
 }
 
 var (
@@ -93,6 +97,14 @@ func (f fakeStore) WriteAudit(ctx context.Context, e report.AuditEntry, q report
 	return nil
 }
 
+func (f fakeStore) Notify(ctx context.Context, runID string, customerID int64, q report.Query) error {
+	if err := wait(ctx, q); err != nil {
+		return err
+	}
+	f.notified.Store(runID, true)
+	return nil
+}
+
 var errBoom = errors.New("boom")
 
 func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -123,6 +135,14 @@ func audited(start, done time.Duration) []timeline.Event {
 	return []timeline.Event{
 		detached(ev(start, scenario.StepAudit, timeline.KindStart)),
 		detached(ev(done, scenario.StepAudit, timeline.KindDone)),
+	}
+}
+
+// notified is the background notification starting at start and finishing at done, detached from the run.
+func notified(start, done time.Duration) []timeline.Event {
+	return []timeline.Event{
+		detached(ev(start, scenario.StepNotify, timeline.KindStart)),
+		detached(ev(done, scenario.StepNotify, timeline.KindDone)),
 	}
 }
 
@@ -183,7 +203,7 @@ func TestGenerate(t *testing.T) {
 				ev(ms(600), scenario.StepRecommendations, timeline.KindDone),
 				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(1100), scenario.StepSaveReport, timeline.KindDone),
-			}, audited(ms(1100), ms(1100))),
+			}, audited(ms(1100), ms(1100)), notified(ms(1100), ms(1100))),
 		},
 		{
 			name:      "a failure loading the customer skips the rest, and is audited",
@@ -266,6 +286,8 @@ func TestGenerate(t *testing.T) {
 				ev(ms(200), scenario.StepSaveReport, timeline.KindDone),
 				detached(ev(ms(200), scenario.StepAudit, timeline.KindStart)),
 				detached(timedOut(ms(1200), scenario.StepAudit, "audit timeout: gave up after 1s")),
+				detached(ev(ms(1200), scenario.StepNotify, timeline.KindStart)),
+				detached(ev(ms(1200), scenario.StepNotify, timeline.KindDone)),
 			},
 		},
 		{
@@ -312,7 +334,7 @@ func TestGenerate(t *testing.T) {
 				ev(ms(8100), scenario.StepOrders, timeline.KindDone),
 				ev(ms(8100), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(8100), scenario.StepSaveReport, timeline.KindDone),
-			}, audited(ms(8100), ms(8100))),
+			}, audited(ms(8100), ms(8100)), notified(ms(8100), ms(8100))),
 		},
 		{
 			// The group's context is cancelled, not the run's: there is nothing for the run's cleanup to do.
@@ -354,7 +376,7 @@ func TestGenerate(t *testing.T) {
 					Message: "optional: continuing without it"},
 				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(600), scenario.StepSaveReport, timeline.KindDone),
-			}, audited(ms(600), ms(600))),
+			}, audited(ms(600), ms(600)), notified(ms(600), ms(600))),
 		},
 		{
 			name:         "a required query that times out fails the run with the query timeout as the cause",
@@ -413,6 +435,7 @@ func TestGenerate(t *testing.T) {
 				st := tc.store
 				st.saved = map[string]report.Report{}
 				st.audits = map[string]report.AuditEntry{}
+				st.notified = &sync.Map{}
 				knobDelays := maps.Clone(tc.delays)
 				knobDelays[scenario.StepSaveReport] = scenario.Duration(tc.saveDelay)
 				knobDelays[scenario.StepAudit] = scenario.Duration(tc.auditDelay)
@@ -425,6 +448,7 @@ func TestGenerate(t *testing.T) {
 					FailStep:     tc.failStep,
 					Propagation:  tc.propagation,
 				}})
+				svc.Wait() // the service owns its background work: wait for it before looking
 
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("Generate() error = %v, want %v", err, tc.wantErr)
@@ -443,6 +467,9 @@ func TestGenerate(t *testing.T) {
 					t.Errorf("saved reports = %+v, want %+v", st.saved, wantSaved)
 				}
 				assertAudit(t, st.audits, tc.wantAudit, err, context.Cause(ctx))
+				if _, got := st.notified.Load("run-1"); got != (tc.wantErr == nil) {
+					t.Errorf("customer notified = %v, want %v: only a successful run notifies", got, tc.wantErr == nil)
+				}
 				assertEvents(t, run, tc.wantEvents)
 			})
 		})
@@ -509,11 +536,13 @@ func TestCleanupDoesNotRunWhenTheContextEndsAfterTheRun(t *testing.T) {
 		hub := timeline.NewHub(10)
 		run := hub.StartRun("run-1")
 		ctx, cancel := context.WithCancel(timeline.WithRunID(t.Context(), "run-1"))
-		st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}}
+		st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}, notified: &sync.Map{}}
 
-		if _, err := report.NewService(st, hub).Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1}); err != nil {
+		svc := report.NewService(st, hub)
+		if _, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1}); err != nil {
 			t.Fatalf("Generate() error = %v", err)
 		}
+		svc.Wait()
 		// An HTTP server cancels the request context once the handler returns: that is not the run being
 		// cancelled, and must not trigger its cleanup.
 		cancel()
@@ -526,4 +555,64 @@ func TestCleanupDoesNotRunWhenTheContextEndsAfterTheRun(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestBackgroundNotification(t *testing.T) {
+	tests := []struct {
+		mode         scenario.Mode
+		wantNotified bool
+		wantEvents   []timeline.Event
+	}{
+		{
+			// Under WithoutCancel with its own timeout, the notification outlives the request.
+			mode:         scenario.ModePropagate,
+			wantNotified: true,
+			wantEvents:   notified(0, ms(1000)),
+		},
+		{
+			// Handed the request's context, it is cancelled the moment the handler returns.
+			mode: scenario.ModeRequestCtx,
+			wantEvents: []timeline.Event{
+				detached(ev(0, scenario.StepNotify, timeline.KindStart)),
+				detached(cancelled(0, scenario.StepNotify, "handler returned")),
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hub := timeline.NewHub(10)
+				run := hub.StartRun("run-1")
+				// The request's context: an HTTP server cancels it once the handler returns.
+				ctx, cancel := context.WithCancelCause(timeline.WithRunID(t.Context(), "run-1"))
+				st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}, notified: &sync.Map{}}
+				svc := report.NewService(st, hub)
+
+				_, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1, Knobs: scenario.Knobs{
+					Delays:      map[scenario.Step]scenario.Duration{scenario.StepNotify: scenario.Duration(ms(1000))},
+					Propagation: map[scenario.Boundary]scenario.Mode{scenario.BoundaryAppBackground: tc.mode},
+				}})
+				if err != nil {
+					t.Fatalf("Generate() error = %v", err)
+				}
+				cancel(errors.New("handler returned"))
+				svc.Wait()
+
+				if _, got := st.notified.Load("run-1"); got != tc.wantNotified {
+					t.Errorf("customer notified = %v, want %v", got, tc.wantNotified)
+				}
+				var notify []timeline.Event
+				events, _ := run.Since(0)
+				for _, e := range events {
+					if e.Step == string(scenario.StepNotify) {
+						e.RunID = ""
+						notify = append(notify, e)
+					}
+				}
+				if !slices.Equal(notify, tc.wantEvents) {
+					t.Errorf("notify events:\n%s\nwant:\n%s", format(notify), format(tc.wantEvents))
+				}
+			})
+		})
+	}
 }

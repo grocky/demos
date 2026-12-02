@@ -106,8 +106,13 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	logger.Info("serving", "url", "http://"+l.Addr().String(), "allow_shutdown", *allowShutdown)
-	ws := web.NewServer(report.NewService(st, hub), st, hub, logger)
-	if err := ws.Serve(ctx, l, web.ServeOptions{DrainTimeout: *drain, AllowShutdown: *allowShutdown}); err != nil {
+	svc := report.NewService(st, hub)
+	ws := web.NewServer(svc, st, hub, logger)
+	err = ws.Serve(ctx, l, web.ServeOptions{DrainTimeout: *drain, AllowShutdown: *allowShutdown})
+	// Background work, such as notifications, outlives the requests that started it: let it finish before
+	// the database pool closes under it.
+	svc.Wait()
+	if err != nil {
 		return err
 	}
 	logger.Info("shut down")
