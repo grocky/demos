@@ -28,17 +28,23 @@ var (
 	products = []report.Product{{ID: 301, Name: "Analytical Engine manual"}}
 )
 
-func wait(ctx context.Context, d time.Duration) error {
+var errInjected = errors.New("injected failure")
+
+// wait takes the query's delay, then fails if the query was asked to.
+func wait(ctx context.Context, q report.Query) error {
 	select {
-	case <-time.After(d):
-		return nil
+	case <-time.After(q.Delay):
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	if q.Fail {
+		return errInjected
+	}
+	return nil
 }
 
 func (f fakeStore) LoadCustomer(ctx context.Context, id int64, q report.Query) (report.Customer, error) {
-	if err := wait(ctx, q.Delay); err != nil {
+	if err := wait(ctx, q); err != nil {
 		return report.Customer{}, err
 	}
 	if f.err != nil {
@@ -48,21 +54,21 @@ func (f fakeStore) LoadCustomer(ctx context.Context, id int64, q report.Query) (
 }
 
 func (fakeStore) Orders(ctx context.Context, id int64, q report.Query) ([]report.Order, error) {
-	if err := wait(ctx, q.Delay); err != nil {
+	if err := wait(ctx, q); err != nil {
 		return nil, err
 	}
 	return orders, nil
 }
 
 func (fakeStore) Payments(ctx context.Context, id int64, q report.Query) ([]report.Payment, error) {
-	if err := wait(ctx, q.Delay); err != nil {
+	if err := wait(ctx, q); err != nil {
 		return nil, err
 	}
 	return payments, nil
 }
 
 func (fakeStore) Recommendations(ctx context.Context, id int64, q report.Query) ([]report.Product, error) {
-	if err := wait(ctx, q.Delay); err != nil {
+	if err := wait(ctx, q); err != nil {
 		return nil, err
 	}
 	return products, nil
@@ -105,6 +111,7 @@ func TestGenerate(t *testing.T) {
 		store         fakeStore
 		delays        map[scenario.Step]scenario.Duration
 		queryTimeout  time.Duration // per step; 0 = none
+		failStep      scenario.Step // this step's query fails after its delay
 		cancelAfter   time.Duration // caller cancels; 0 = never
 		callerTimeout time.Duration // caller's own deadline, with cause errRequestTimeout; 0 = none
 		wantReport    report.Report
@@ -163,6 +170,22 @@ func TestGenerate(t *testing.T) {
 				cancelled(ms(1500), scenario.StepOrders, "client went away"),
 				cancelled(ms(1500), scenario.StepPayments, "client went away"),
 				cancelled(ms(1500), scenario.StepRecommendations, "client went away"),
+			},
+		},
+		{
+			name:     "one parallel query failing cancels the others, with the failure as the cause",
+			delays:   delays(100, 10_000, 1000, 10_000),
+			failStep: scenario.StepPayments,
+			wantErr:  errInjected,
+			wantEvents: []timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(100), scenario.StepOrders, timeline.KindStart),
+				ev(ms(100), scenario.StepPayments, timeline.KindStart),
+				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				{Elapsed: ms(1100), Layer: timeline.LayerApp, Step: string(scenario.StepPayments), Kind: timeline.KindError, Err: "injected failure"},
+				cancelled(ms(1100), scenario.StepOrders, "injected failure"),
+				cancelled(ms(1100), scenario.StepRecommendations, "injected failure"),
 			},
 		},
 		{
@@ -241,6 +264,7 @@ func TestGenerate(t *testing.T) {
 				got, err := svc.Generate(ctx, report.Request{CustomerID: 1, Knobs: scenario.Knobs{
 					Delays:       tc.delays,
 					QueryTimeout: scenario.Duration(tc.queryTimeout),
+					FailStep:     tc.failStep,
 				}})
 
 				if !errors.Is(err, tc.wantErr) {

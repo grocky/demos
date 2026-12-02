@@ -56,6 +56,8 @@ type Knobs struct {
 	QueryTimeout Duration `json:"queryTimeout,omitempty"`
 	// Delays is how long each step's database query sleeps on the Postgres server.
 	Delays map[Step]Duration `json:"delays,omitempty"`
+	// FailStep names a step whose query raises an error on the database server after its delay.
+	FailStep Step `json:"failStep,omitempty"`
 	// ClientCancelAfter is when the client (UI or CLI) cancels the run by hanging up. Zero means it never
 	// does. The client acts on it; the server ignores it, because a server cannot cancel on a client's behalf.
 	ClientCancelAfter Duration `json:"clientCancelAfter,omitempty"`

@@ -57,6 +57,8 @@ type Report struct {
 type Query struct {
 	// Delay is how long the query sleeps on the database server before returning.
 	Delay time.Duration
+	// Fail makes the query raise an error on the database server once the delay is over.
+	Fail bool
 }
 
 // Store is what the app layer needs from the database.
@@ -97,8 +99,9 @@ func (s *Service) Generate(ctx context.Context, req Request) (Report, error) {
 	}
 	rep := Report{Customer: c}
 
-	// The group's context is a child of ctx: cancelling ctx cancels every query in the group. (It is also
-	// cancelled when any query fails, so the others stop early instead of finishing work nobody will use.)
+	// The group's context is a child of ctx: cancelling ctx cancels every query in the group. It is also
+	// cancelled, with the error as its cause, as soon as any query fails: without all three parts there is no
+	// report, so the others stop instead of finishing work nobody will use.
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() (err error) {
 		rep.Orders, err = runStep(gctx, s, scenario.StepOrders, req.Knobs, func(ctx context.Context, q Query) ([]Order, error) {
@@ -148,7 +151,7 @@ func runStep[T any](ctx context.Context, s *Service, step scenario.Step, knobs s
 		defer cancel()
 	}
 
-	v, err := call(stepCtx, Query{Delay: knobs.Delays[step].Std()})
+	v, err := call(stepCtx, Query{Delay: knobs.Delays[step].Std(), Fail: knobs.FailStep == step})
 	s.hub.EmitOutcome(stepCtx, timeline.LayerApp, string(step), err)
 	// If the parent ran out first, the child reports the parent's cause, so this only matches the step's
 	// own deadline.
