@@ -244,7 +244,11 @@ func runStep[T any](ctx context.Context, s *Service, step scenario.Step, knobs s
 		defer cancel()
 	}
 
-	v, err := call(stepCtx, Query{Delay: knobs.Delays[step].Std(), Fail: knobs.FailStep == step})
+	callCtx := stepCtx
+	if knobs.ModeAt(scenario.BoundaryAppStore) == scenario.ModeDrop {
+		callCtx = dropContext(stepCtx)
+	}
+	v, err := call(callCtx, Query{Delay: knobs.Delays[step].Std(), Fail: knobs.FailStep == step})
 	s.hub.EmitOutcome(stepCtx, timeline.LayerApp, string(step), err)
 	// If the parent ran out first, the child reports the parent's cause, so this only matches the step's
 	// own deadline.

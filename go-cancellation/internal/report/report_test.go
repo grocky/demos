@@ -155,6 +155,7 @@ func TestGenerate(t *testing.T) {
 		auditTimeout  time.Duration // 0 = the service's default
 		queryTimeout  time.Duration // per step; 0 = none
 		failStep      scenario.Step // this step's query fails after its delay
+		propagation   map[scenario.Boundary]scenario.Mode
 		cancelAfter   time.Duration // caller cancels; 0 = never
 		callerTimeout time.Duration // caller's own deadline, with cause errRequestTimeout; 0 = none
 		wantReport    report.Report
@@ -289,6 +290,31 @@ func TestGenerate(t *testing.T) {
 			}, audited(ms(1500), ms(1500))),
 		},
 		{
+			// The mistake: the store is handed a fresh context, so the caller's cancel cannot reach it. The
+			// caller gave up at 1s; the work carries on to the end, report saved and all.
+			name:        "a context dropped between app and store: cancelling stops nothing",
+			delays:      delays(100, 8000, 100, 100),
+			propagation: map[scenario.Boundary]scenario.Mode{scenario.BoundaryAppStore: scenario.ModeDrop},
+			cancelAfter: ms(1000),
+			wantReport: report.Report{
+				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
+			},
+			wantAudit: report.AuditOK,
+			wantEvents: slices.Concat([]timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(100), scenario.StepOrders, timeline.KindStart),
+				ev(ms(100), scenario.StepPayments, timeline.KindStart),
+				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				ev(ms(200), scenario.StepPayments, timeline.KindDone),
+				ev(ms(200), scenario.StepRecommendations, timeline.KindDone),
+				cleanedUp(ms(1000), "context canceled", "client went away"),
+				ev(ms(8100), scenario.StepOrders, timeline.KindDone),
+				ev(ms(8100), scenario.StepSaveReport, timeline.KindStart),
+				ev(ms(8100), scenario.StepSaveReport, timeline.KindDone),
+			}, audited(ms(8100), ms(8100))),
+		},
+		{
 			// The group's context is cancelled, not the run's: there is nothing for the run's cleanup to do.
 			name:      "one parallel query failing cancels the others, with the failure as the cause",
 			delays:    delays(100, 10_000, 1000, 10_000),
@@ -397,6 +423,7 @@ func TestGenerate(t *testing.T) {
 					QueryTimeout: scenario.Duration(tc.queryTimeout),
 					AuditTimeout: scenario.Duration(tc.auditTimeout),
 					FailStep:     tc.failStep,
+					Propagation:  tc.propagation,
 				}})
 
 				if !errors.Is(err, tc.wantErr) {

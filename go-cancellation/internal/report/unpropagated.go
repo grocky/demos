@@ -1,0 +1,21 @@
+package report
+
+// This file holds the app layer's deliberately wrong context handling, and nothing else. Each function is
+// reachable only through a propagation knob, and is named in the scenario that shows its mistake. The
+// correct path in report.go stays the default.
+
+import (
+	"context"
+
+	"github.com/grocky/demos/go-cancellation/internal/timeline"
+)
+
+// dropContext is the mistake the dropped-context scenario shows: the store is handed context.Background()
+// instead of ctx. It happens when a function gained a ctx parameter after it was written, and the calls
+// inside it were never updated. It compiles, it works, and nothing the caller does can cancel the work any
+// more: not a client hanging up, not a deadline.
+func dropContext(ctx context.Context) context.Context {
+	// Only the timeline's tags are carried over, so the orphaned work still shows on the run's timeline.
+	// In real code they would be lost too, along with trace IDs and request-scoped loggers.
+	return timeline.WithTagsOf(context.Background(), ctx)
+}
