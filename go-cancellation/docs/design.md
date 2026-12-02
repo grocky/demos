@@ -389,7 +389,7 @@ sequenceDiagram
     OS->>M: SIGTERM
     M->>M: root ctx Done (signal.NotifyContext)
     M->>S: Shutdown(ctx with drainTimeout)
-    Note over S: stops accepting; new runs refused
+    Note over S: stops accepting, new runs refused
     Note over R: keeps running (Shutdown does not cancel it)
     alt run finishes within drainTimeout
         R-->>S: response complete
