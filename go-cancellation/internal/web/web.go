@@ -42,6 +42,8 @@ const DeadlineHeader = "X-Request-Deadline"
 // Generator is what the HTTP layer needs from the app layer.
 type Generator interface {
 	Generate(ctx context.Context, req report.Request) (report.Report, error)
+	// Scoring reports the app's scoring gauges: work that may outlive its caller.
+	Scoring() report.ScoringStats
 }
 
 // ActivitySource reports what the database is doing right now: the queries running on the server, and the
@@ -53,8 +55,9 @@ type ActivitySource interface {
 
 // Runtime is what GET /api/runtime reports: the gauges that show work outliving its caller.
 type Runtime struct {
-	Goroutines int       `json:"goroutines"`
-	Pool       PoolStats `json:"pool"`
+	Goroutines int                 `json:"goroutines"`
+	Scoring    report.ScoringStats `json:"scoring"`
+	Pool       PoolStats           `json:"pool"`
 }
 
 // PoolStats is the state of the database connection pool. Queries nobody can cancel hold connections, and
@@ -146,6 +149,7 @@ func (s *Server) runtime(w http.ResponseWriter, _ *http.Request) {
 	p := s.activity.PoolStats()
 	s.writeJSON(w, Runtime{
 		Goroutines: goruntime.NumGoroutine(),
+		Scoring:    s.gen.Scoring(),
 		Pool: PoolStats{Open: p.OpenConnections, InUse: p.InUse, Idle: p.Idle,
 			WaitCount: p.WaitCount, WaitDuration: p.WaitDuration},
 	})

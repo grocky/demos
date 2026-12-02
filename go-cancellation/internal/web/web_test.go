@@ -30,7 +30,10 @@ type fakeGenerator struct {
 	release chan struct{} // nil = return immediately after emitting
 	gotReq  chan report.Request
 	gotErr  chan error
+	scoring report.ScoringStats // what Scoring reports
 }
+
+func (f *fakeGenerator) Scoring() report.ScoringStats { return f.scoring }
 
 func (f *fakeGenerator) Generate(ctx context.Context, req report.Request) (report.Report, error) {
 	f.gotReq <- req
@@ -60,13 +63,15 @@ func (f fakeActivity) PoolStats() sql.DBStats { return f.pool }
 
 func newTestServer(t *testing.T, release chan struct{}) (*httptest.Server, *fakeGenerator, *timeline.Hub) {
 	t.Helper()
-	return newTestServerWithActivity(t, release, fakeActivity{})
+	return newTestServerWithGauges(t, release, fakeActivity{}, report.ScoringStats{})
 }
 
-func newTestServerWithActivity(t *testing.T, release chan struct{}, activity fakeActivity) (*httptest.Server, *fakeGenerator, *timeline.Hub) {
+// newTestServerWithGauges serves a fake app whose database reports activity, and whose scoring reports
+// scoring.
+func newTestServerWithGauges(t *testing.T, release chan struct{}, activity fakeActivity, scoring report.ScoringStats) (*httptest.Server, *fakeGenerator, *timeline.Hub) {
 	t.Helper()
 	hub := timeline.NewHub(10)
-	gen := &fakeGenerator{hub: hub, release: release, gotReq: make(chan report.Request, 1), gotErr: make(chan error, 1)}
+	gen := &fakeGenerator{hub: hub, release: release, gotReq: make(chan report.Request, 1), gotErr: make(chan error, 1), scoring: scoring}
 	srv := httptest.NewServer(web.NewServer(gen, activity, hub, slog.New(slog.DiscardHandler)).Handler())
 	t.Cleanup(srv.Close)
 	return srv, gen, hub
@@ -302,7 +307,7 @@ func TestDBActivity(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv, _, _ := newTestServerWithActivity(t, nil, tc.activity)
+			srv, _, _ := newTestServerWithGauges(t, nil, tc.activity, report.ScoringStats{})
 			resp, err := srv.Client().Get(srv.URL + "/api/db/activity")
 			if err != nil {
 				t.Fatalf("GET /api/db/activity error = %v", err)
@@ -325,10 +330,11 @@ func TestDBActivity(t *testing.T) {
 	}
 }
 
-func TestRuntimeReportsGoroutinesAndThePool(t *testing.T) {
+func TestRuntimeReportsGoroutinesScoringAndThePool(t *testing.T) {
 	t.Parallel()
 	pool := sql.DBStats{OpenConnections: 5, InUse: 4, Idle: 1, WaitCount: 12, WaitDuration: 3 * time.Second}
-	srv, _, _ := newTestServerWithActivity(t, nil, fakeActivity{pool: pool})
+	scoring := report.ScoringStats{Busy: 2, Goroutines: 3}
+	srv, _, _ := newTestServerWithGauges(t, nil, fakeActivity{pool: pool}, scoring)
 
 	resp, err := srv.Client().Get(srv.URL + "/api/runtime")
 	if err != nil {
@@ -340,8 +346,8 @@ func TestRuntimeReportsGoroutinesAndThePool(t *testing.T) {
 		t.Fatalf("decoding runtime: %v", err)
 	}
 	want := web.PoolStats{Open: 5, InUse: 4, Idle: 1, WaitCount: 12, WaitDuration: 3 * time.Second}
-	if got.Goroutines == 0 || got.Pool != want {
-		t.Errorf("GET /api/runtime = %+v, want a goroutine count and pool %+v", got, want)
+	if got.Goroutines == 0 || got.Pool != want || got.Scoring != scoring {
+		t.Errorf("GET /api/runtime = %+v, want a goroutine count, scoring %+v and pool %+v", got, scoring, want)
 	}
 }
 
