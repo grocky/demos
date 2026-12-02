@@ -221,6 +221,8 @@ async function pollRuntime() {
     if (!resp.ok) return;
     const r = await resp.json();
     $("goroutines").textContent = r.goroutines;
+    $("busy-scorers").textContent = r.scoring.busy;
+    $("scoring-goroutines").textContent = r.scoring.goroutines;
     $("pool-in-use").textContent = `${r.pool.inUse} of ${r.pool.open} open`;
     $("pool-waits").textContent = `${r.pool.waitCount} times, ${(r.pool.waitDuration / 1e9).toFixed(1)}s in all`;
   } catch {
