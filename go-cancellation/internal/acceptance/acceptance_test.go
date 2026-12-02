@@ -97,15 +97,17 @@ func checkOutcome(t *testing.T, want scenario.Expectation, result *web.RunLine, 
 	if got == scenario.OutcomeReport && !slices.Equal(result.Report.Skipped, want.Skipped) {
 		t.Errorf("report skipped %v, want %v", result.Report.Skipped, want.Skipped)
 	}
-	if got == scenario.OutcomeFailed && !strings.Contains(result.Cause, want.Cause) {
-		t.Errorf("result cause = %q, want it to contain %q", result.Cause, want.Cause)
+	// A run can fail because its context was cancelled (the reason is in the cause) or because a step
+	// failed outright (the reason is in the error), so look in both.
+	if got == scenario.OutcomeFailed && !strings.Contains(result.Error+" "+result.Cause, want.Cause) {
+		t.Errorf("result error %q, cause %q: want one to contain %q", result.Error, result.Cause, want.Cause)
 	}
 }
 
 // checkSteps compares how each app-layer step ended with the expectation.
 func checkSteps(t *testing.T, want scenario.Expectation, events []timeline.Event) {
 	t.Helper()
-	var done, cancelled []scenario.Step
+	var done, cancelled, failed []scenario.Step
 	for _, e := range events {
 		if e.Layer != timeline.LayerApp {
 			continue
@@ -113,6 +115,8 @@ func checkSteps(t *testing.T, want scenario.Expectation, events []timeline.Event
 		switch e.Kind {
 		case timeline.KindDone:
 			done = append(done, scenario.Step(e.Step))
+		case timeline.KindError:
+			failed = append(failed, scenario.Step(e.Step))
 		case timeline.KindCancelled:
 			cancelled = append(cancelled, scenario.Step(e.Step))
 			if !strings.Contains(e.Cause, want.Cause) {
@@ -125,6 +129,9 @@ func checkSteps(t *testing.T, want scenario.Expectation, events []timeline.Event
 	}
 	if !sameSteps(cancelled, want.Cancelled) {
 		t.Errorf("steps cancelled = %v, want %v", cancelled, want.Cancelled)
+	}
+	if !sameSteps(failed, want.Failed) {
+		t.Errorf("steps failed = %v, want %v", failed, want.Failed)
 	}
 }
 

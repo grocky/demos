@@ -93,10 +93,11 @@ const (
 // nothing running on Postgres once it finishes, unless the scenario exists to show otherwise.
 type Expectation struct {
 	Outcome Outcome `json:"outcome"`
-	// Done and Cancelled list the steps the app layer completes and cancels.
+	// Done, Cancelled and Failed list the steps the app layer completes, cancels and sees fail.
 	Done      []Step `json:"done,omitempty"`
 	Cancelled []Step `json:"cancelled,omitempty"`
-	// Cause is text every cancelled step's cause, and a failed run's cause, must contain.
+	Failed    []Step `json:"failed,omitempty"`
+	// Cause is text every cancelled step's cause, and a failed run's error or cause, must contain.
 	Cause string `json:"cause,omitempty"`
 	// Skipped lists optional steps the report leaves out.
 	Skipped []Step `json:"skipped,omitempty"`
@@ -169,6 +170,28 @@ func Catalog() []Scenario {
 				Done:      []Step{StepLoadCustomer},
 				Cancelled: fanOutSteps,
 				Cause:     "request timeout",
+			},
+		},
+		{
+			Name: "fan-out-fail-fast",
+			Description: "Payments fails after 1s while orders and recommendations would take 10s. Without " +
+				"payments there is no report, so the errgroup cancels the other two at once, with the " +
+				"payments error as the cause.",
+			Knobs: Knobs{
+				FailStep: StepPayments,
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(10 * time.Second),
+					StepPayments:        Duration(1 * time.Second),
+					StepRecommendations: Duration(10 * time.Second),
+				},
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeFailed,
+				Done:      []Step{StepLoadCustomer},
+				Failed:    []Step{StepPayments},
+				Cancelled: []Step{StepOrders, StepRecommendations},
+				Cause:     "injected failure in payments",
 			},
 		},
 		{
