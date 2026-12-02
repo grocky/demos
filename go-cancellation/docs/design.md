@@ -197,8 +197,8 @@ type Scenario struct {
 |---|---|---|---|
 | `happy-path` | none | short delays everywhere | Report saved, audit written, no cancellations. Baseline for comparison. |
 | `client-abort` | 1, 6, 9 | 10s fan-out delays; client cancels at 1.5s | All three fan-out queries cancelled with `Canceled`; queries gone from `pg_stat_activity` within ~100ms; `AfterFunc` cleanup ran. |
-| `request-timeout` | 2, 6 | `RequestTimeout=2s`, fan-out delay 5s | Cause `ErrRequestTimeout` at every layer; HTTP 504. |
-| `query-timeout-fallback` | 3 | `QueryTimeout=500ms`, recommendations delay 3s | Only recommendations is cancelled (`ErrQueryTimeout`); app returns the report without recommendations; request succeeds. |
+| `request-timeout` | 2, 6 | `RequestTimeout=2s`, fan-out delay 5s | Cause `ErrRequestTimeout` at every layer; the stream's result line carries the error and cause. (No 504: the streamed response's 200 status is sent before the deadline fires.) |
+| `query-timeout-fallback` | 3 | `QueryTimeout=500ms`, recommendations delay 3s | Only recommendations is cancelled (`ErrQueryTimeout`); app returns the report without recommendations, listed in `skipped`; request succeeds. A required step timing out instead fails the run with `ErrQueryTimeout` as its cause. |
 | `deadline-not-propagated` | 4 | client `--timeout=1s`, `PropagateDeadline=false`, delay 5s | Client gives up at 1s **and closes the connection**, so the server is cancelled by disconnect (type 1), not by deadline. Contrast with the next scenario. |
 | `deadline-propagated` | 4, 2 | same, `PropagateDeadline=true` | Server ctx has a deadline from the header; cancellation cause is the propagated deadline; the server stops at the same time as the client, even if a proxy kept the connection open. |
 | `fan-out-fail-fast` | 5, 6 | payments query raises an error at 1s, others delay 10s | Orders and recommendations cancelled; cause is the payments error. |
