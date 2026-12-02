@@ -16,6 +16,9 @@ func TestCatalogIsWellFormed(t *testing.T) {
 		if s.Name == "" || s.Description == "" {
 			t.Errorf("scenario %+v: name and description are required", s)
 		}
+		if s.Expect.Outcome == "" {
+			t.Errorf("scenario %q: Expect.Outcome is required, so the acceptance suite can check it", s.Name)
+		}
 		if seen[s.Name] {
 			t.Errorf("scenario name %q is used more than once", s.Name)
 		}

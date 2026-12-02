@@ -472,6 +472,8 @@ go-cancellation/
     web/                     # handlers, NDJSON streaming, deadline header, shutdown
       ui/                    # index.html, app.js, style.css (go:embed)
     client/                  # HTTP client used by `canceldemo run`, `watch-db` and `load`
+    acceptance/              # tests only: every scenario through the real server and Postgres, checked
+                             # against its Expect
   docs/design.md
 ```
 

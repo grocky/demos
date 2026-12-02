@@ -77,12 +77,41 @@ func (k Knobs) WithOverrides(raw json.RawMessage) (Knobs, error) {
 	return out, nil
 }
 
+// Outcome is how a run ends, as its client sees it.
+type Outcome string
+
+const (
+	OutcomeReport          Outcome = "report"           // the client got a report
+	OutcomeFailed          Outcome = "failed"           // the server reported an error
+	OutcomeClientCancelled Outcome = "client-cancelled" // the client hung up first
+)
+
+// Expectation is what a scenario must show when it runs. The acceptance suite checks every scenario against
+// its expectation, and the UI shows it to the presenter. Every scenario must also leave no orphaned work and
+// nothing running on Postgres once it finishes, unless the scenario exists to show otherwise.
+type Expectation struct {
+	Outcome Outcome `json:"outcome"`
+	// Done and Cancelled list the steps the app layer completes and cancels.
+	Done      []Step `json:"done,omitempty"`
+	Cancelled []Step `json:"cancelled,omitempty"`
+	// Cause is text every cancelled step's cause, and a failed run's cause, must contain.
+	Cause string `json:"cause,omitempty"`
+	// Skipped lists optional steps the report leaves out.
+	Skipped []Step `json:"skipped,omitempty"`
+}
+
 // Scenario is a named preset of knobs that demonstrates one kind of cancellation.
 type Scenario struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Knobs       Knobs  `json:"knobs"`
+	Name        string      `json:"name"`
+	Description string      `json:"description"`
+	Knobs       Knobs       `json:"knobs"`
+	Expect      Expectation `json:"expect"`
 }
+
+var (
+	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations}
+	fanOutSteps = []Step{StepOrders, StepPayments, StepRecommendations}
+)
 
 // Catalog returns every scenario, in the order a presenter would run them. Each call returns fresh values, so
 // callers may modify what they get back.
@@ -99,6 +128,7 @@ func Catalog() []Scenario {
 					StepRecommendations: Duration(400 * time.Millisecond),
 				},
 			},
+			Expect: Expectation{Outcome: OutcomeReport, Done: allSteps},
 		},
 		{
 			Name: "client-abort",
@@ -112,6 +142,11 @@ func Catalog() []Scenario {
 					StepRecommendations: Duration(10 * time.Second),
 				},
 				ClientCancelAfter: Duration(1500 * time.Millisecond),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      []Step{StepLoadCustomer},
+				Cancelled: fanOutSteps,
 			},
 		},
 		{
@@ -127,6 +162,12 @@ func Catalog() []Scenario {
 					StepRecommendations: Duration(5 * time.Second),
 				},
 			},
+			Expect: Expectation{
+				Outcome:   OutcomeFailed,
+				Done:      []Step{StepLoadCustomer},
+				Cancelled: fanOutSteps,
+				Cause:     "request timeout",
+			},
 		},
 		{
 			Name: "query-timeout-fallback",
@@ -141,6 +182,13 @@ func Catalog() []Scenario {
 					StepPayments:        Duration(150 * time.Millisecond),
 					StepRecommendations: Duration(3 * time.Second),
 				},
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeReport,
+				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments},
+				Cancelled: []Step{StepRecommendations},
+				Cause:     "query timeout",
+				Skipped:   []Step{StepRecommendations},
 			},
 		},
 	}

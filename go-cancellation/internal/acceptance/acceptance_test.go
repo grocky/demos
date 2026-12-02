@@ -1,0 +1,158 @@
+// Package acceptance runs every scenario in the catalog through the real server, app layer and Postgres
+// store, and checks that the run did what the scenario's Expect says. The catalog is the acceptance suite:
+// adding a scenario adds a test.
+package acceptance_test
+
+import (
+	"context"
+	"log/slog"
+	"net/http/httptest"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/grocky/demos/go-cancellation/internal/client"
+	"github.com/grocky/demos/go-cancellation/internal/report"
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
+	"github.com/grocky/demos/go-cancellation/internal/store"
+	"github.com/grocky/demos/go-cancellation/internal/timeline"
+	"github.com/grocky/demos/go-cancellation/internal/web"
+)
+
+func TestScenarios(t *testing.T) {
+	t.Parallel()
+	dbURL := os.Getenv("CANCELDEMO_TEST_DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("CANCELDEMO_TEST_DATABASE_URL not set; run `make test-integration`")
+	}
+
+	for _, sc := range scenario.Catalog() {
+		t.Run(sc.Name, func(t *testing.T) {
+			t.Parallel()
+			st, c := startServer(t, dbURL, "canceldemo-acceptance-"+sc.Name)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if after := sc.Knobs.ClientCancelAfter.Std(); after > 0 {
+				time.AfterFunc(after, cancel)
+			}
+
+			var result *web.RunLine
+			runID, err := c.Run(ctx, web.StartRunRequest{Scenario: sc.Name}, func(l web.RunLine) {
+				if l.Type == "result" {
+					result = &l
+				}
+			})
+			if runID == "" {
+				t.Fatalf("Run(%s) did not start: %v", sc.Name, err)
+			}
+
+			events, err := c.WaitForFinish(t.Context(), runID, 0, 50*time.Millisecond)
+			if err != nil {
+				t.Fatalf("WaitForFinish(%s) error = %v", runID, err)
+			}
+
+			checkOutcome(t, sc.Expect, result, ctx.Err() != nil)
+			checkSteps(t, sc.Expect, events)
+			checkNoOrphanedWork(t, events)
+			checkNothingLeftRunning(t, st)
+		})
+	}
+}
+
+// startServer wires the real layers together behind an HTTP server, with a store whose connections carry
+// appName so this scenario's pg_stat_activity checks only see its own queries.
+func startServer(t *testing.T, dbURL, appName string) (*store.Store, *client.Client) {
+	t.Helper()
+	hub := timeline.NewHub(10)
+	st, err := store.Open(t.Context(), dbURL, store.Options{ApplicationName: appName}, hub)
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	srv := httptest.NewServer(web.NewServer(report.NewService(st, hub), st, hub, slog.New(slog.DiscardHandler)).Handler())
+	t.Cleanup(srv.Close)
+	return st, client.New(srv.URL, srv.Client())
+}
+
+func checkOutcome(t *testing.T, want scenario.Expectation, result *web.RunLine, clientCancelled bool) {
+	t.Helper()
+	var got scenario.Outcome
+	switch {
+	case clientCancelled:
+		got = scenario.OutcomeClientCancelled
+	case result == nil:
+		t.Fatalf("stream ended without a result line")
+	case result.Error != "":
+		got = scenario.OutcomeFailed
+	default:
+		got = scenario.OutcomeReport
+	}
+	if got != want.Outcome {
+		t.Errorf("outcome = %s (result %+v), want %s", got, result, want.Outcome)
+	}
+	if got == scenario.OutcomeReport && !slices.Equal(result.Report.Skipped, want.Skipped) {
+		t.Errorf("report skipped %v, want %v", result.Report.Skipped, want.Skipped)
+	}
+	if got == scenario.OutcomeFailed && !strings.Contains(result.Cause, want.Cause) {
+		t.Errorf("result cause = %q, want it to contain %q", result.Cause, want.Cause)
+	}
+}
+
+// checkSteps compares how each app-layer step ended with the expectation.
+func checkSteps(t *testing.T, want scenario.Expectation, events []timeline.Event) {
+	t.Helper()
+	var done, cancelled []scenario.Step
+	for _, e := range events {
+		if e.Layer != timeline.LayerApp {
+			continue
+		}
+		switch e.Kind {
+		case timeline.KindDone:
+			done = append(done, scenario.Step(e.Step))
+		case timeline.KindCancelled:
+			cancelled = append(cancelled, scenario.Step(e.Step))
+			if !strings.Contains(e.Cause, want.Cause) {
+				t.Errorf("%s cancelled with cause %q, want it to contain %q", e.Step, e.Cause, want.Cause)
+			}
+		}
+	}
+	if !sameSteps(done, want.Done) {
+		t.Errorf("steps done = %v, want %v", done, want.Done)
+	}
+	if !sameSteps(cancelled, want.Cancelled) {
+		t.Errorf("steps cancelled = %v, want %v", cancelled, want.Cancelled)
+	}
+}
+
+func checkNoOrphanedWork(t *testing.T, events []timeline.Event) {
+	t.Helper()
+	for _, e := range events {
+		if e.Orphaned {
+			t.Errorf("orphaned work: %+v", e)
+		}
+	}
+}
+
+// checkNothingLeftRunning confirms that once a run has finished, none of its queries are still running on
+// the Postgres server.
+func checkNothingLeftRunning(t *testing.T, st *store.Store) {
+	t.Helper()
+	active, err := st.Activity(t.Context())
+	if err != nil {
+		t.Fatalf("Activity() error = %v", err)
+	}
+	if len(active) > 0 {
+		t.Errorf("queries still running on Postgres after the run finished: %+v", active)
+	}
+}
+
+func sameSteps(a, b []scenario.Step) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
