@@ -157,6 +157,56 @@ func TestShutdownAsksTheServerToShutDown(t *testing.T) {
 	}
 }
 
+func TestBackgroundPending(t *testing.T) {
+	t.Parallel()
+	start := func(step string) timeline.Event {
+		return timeline.Event{Layer: timeline.LayerApp, Step: step, Kind: timeline.KindStart, Detached: true}
+	}
+	done := func(step string) timeline.Event {
+		return timeline.Event{Layer: timeline.LayerApp, Step: step, Kind: timeline.KindDone, Detached: true}
+	}
+	tests := []struct {
+		name   string
+		events []timeline.Event
+		want   bool
+	}{
+		{name: "nothing detached", events: []timeline.Event{{Layer: timeline.LayerApp, Step: "orders", Kind: timeline.KindStart}}},
+		{name: "detached work that finished within the request", events: []timeline.Event{start("audit"), done("audit")}},
+		{name: "a detached note is not work under way", events: []timeline.Event{
+			{Layer: timeline.LayerApp, Step: "cleanup", Kind: timeline.KindInfo, Detached: true}}},
+		{name: "detached work still going", events: []timeline.Event{start("audit"), done("audit"), start("notify")}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := client.BackgroundPending(tc.events); got != tc.want {
+				t.Errorf("BackgroundPending(%+v) = %v, want %v", tc.events, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWaitForBackgroundReturnsWhatHappenedAfterTheResponse(t *testing.T) {
+	t.Parallel()
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		events := `[{"layer":"http","kind":"finished","elapsed":0},{"layer":"app","step":"notify","kind":"start","detached":true,"elapsed":0}`
+		if polls.Add(1) > 2 {
+			events += `,{"layer":"app","step":"notify","kind":"cancelled","detached":true,"elapsed":1},{"layer":"app","kind":"finished","detached":true,"elapsed":1}`
+		}
+		fmt.Fprint(w, events+"]")
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := client.New(srv.URL, srv.Client()).WaitForBackground(t.Context(), "run-1", 2, time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForBackground() error = %v", err)
+	}
+	if len(got) != 2 || got[0].Kind != timeline.KindCancelled || got[1].Kind != timeline.KindFinished {
+		t.Errorf("WaitForBackground() = %+v, want the notification's outcome and the background finished event", got)
+	}
+}
+
 func TestFormatEvent(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

@@ -143,7 +143,14 @@ func notified(start, done time.Duration) []timeline.Event {
 	return []timeline.Event{
 		detached(ev(start, scenario.StepNotify, timeline.KindStart)),
 		detached(ev(done, scenario.StepNotify, timeline.KindDone)),
+		backgroundFinished(done),
 	}
+}
+
+// backgroundFinished marks the end of the background work a run started.
+func backgroundFinished(elapsed time.Duration) timeline.Event {
+	return detached(timeline.Event{Elapsed: elapsed, Layer: timeline.LayerApp, Kind: timeline.KindFinished,
+		Message: "background work finished"})
 }
 
 // cleanedUp is the AfterFunc cleanup running at the moment the run is cancelled.
@@ -288,6 +295,7 @@ func TestGenerate(t *testing.T) {
 				detached(timedOut(ms(1200), scenario.StepAudit, "audit timeout: gave up after 1s")),
 				detached(ev(ms(1200), scenario.StepNotify, timeline.KindStart)),
 				detached(ev(ms(1200), scenario.StepNotify, timeline.KindDone)),
+				backgroundFinished(ms(1200)),
 			},
 		},
 		{
@@ -575,6 +583,7 @@ func TestBackgroundNotification(t *testing.T) {
 			wantEvents: []timeline.Event{
 				detached(ev(0, scenario.StepNotify, timeline.KindStart)),
 				detached(cancelled(0, scenario.StepNotify, "handler returned")),
+				backgroundFinished(0),
 			},
 		},
 	}
@@ -595,6 +604,13 @@ func TestBackgroundNotification(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Generate() error = %v", err)
 				}
+				// The start is recorded before Generate returns, so the caller's stream always shows that
+				// background work is under way.
+				if events, _ := run.Since(0); !slices.ContainsFunc(events, func(e timeline.Event) bool {
+					return e.Step == string(scenario.StepNotify) && e.Kind == timeline.KindStart
+				}) {
+					t.Errorf("events when Generate returned = %+v, want the notification's start among them", events)
+				}
 				cancel(errors.New("handler returned"))
 				svc.Wait()
 
@@ -604,7 +620,7 @@ func TestBackgroundNotification(t *testing.T) {
 				var notify []timeline.Event
 				events, _ := run.Since(0)
 				for _, e := range events {
-					if e.Step == string(scenario.StepNotify) {
+					if e.Step == string(scenario.StepNotify) || e.Kind == timeline.KindFinished {
 						e.RunID = ""
 						notify = append(notify, e)
 					}

@@ -159,13 +159,17 @@ func (s *Service) notifyInBackground(ctx context.Context, req Request) {
 	// Either way the work is meant to outlive the caller; only its cancellation differs.
 	bgCtx = timeline.WithDetached(bgCtx)
 
+	// Recorded before returning, so the caller's own events always show that background work is under
+	// way, and a client knows to wait for the finished event below.
+	s.hub.Emit(bgCtx, timeline.Event{Layer: timeline.LayerApp, Step: string(scenario.StepNotify), Kind: timeline.KindStart})
 	s.background.Add(1)
 	go func() {
 		defer s.background.Done()
 		defer cancel()
-		_, _ = runStep(bgCtx, s, scenario.StepNotify, req.Knobs, func(ctx context.Context, q Query) (struct{}, error) {
+		_, _ = runStarted(bgCtx, s, scenario.StepNotify, req.Knobs, func(ctx context.Context, q Query) (struct{}, error) {
 			return struct{}{}, s.store.Notify(ctx, req.RunID, req.CustomerID, q)
 		})
+		s.hub.Emit(bgCtx, timeline.Event{Layer: timeline.LayerApp, Kind: timeline.KindFinished, Message: "background work finished"})
 	}()
 }
 
@@ -277,7 +281,11 @@ func (s *Service) generate(ctx context.Context, req Request) (Report, error) {
 // cancelled.
 func runStep[T any](ctx context.Context, s *Service, step scenario.Step, knobs scenario.Knobs, call func(context.Context, Query) (T, error)) (T, error) {
 	s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerApp, Step: string(step), Kind: timeline.KindStart})
+	return runStarted(ctx, s, step, knobs, call)
+}
 
+// runStarted is runStep for a step whose start has already been recorded.
+func runStarted[T any](ctx context.Context, s *Service, step scenario.Step, knobs scenario.Knobs, call func(context.Context, Query) (T, error)) (T, error) {
 	stepCtx := ctx
 	if timeout := knobs.QueryTimeout.Std(); timeout > 0 {
 		var cancel context.CancelFunc

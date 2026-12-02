@@ -190,6 +190,7 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 
 	began := time.Now()
 	seen := 0
+	var streamed []timeline.Event
 	fmt.Fprintf(stdout, "%8s  %-6s  %-15s  %-9s  %s\n", "elapsed", "layer", "step", "what", "detail")
 	if *shutdownAfter > 0 {
 		// The shutdown request runs alongside the stream and prints to the same output.
@@ -215,6 +216,7 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		switch {
 		case l.Type == "event":
 			seen++
+			streamed = append(streamed, *l.Event)
 			fmt.Fprintln(stdout, client.FormatEvent(*l.Event))
 		case l.Error != "":
 			cause := ""
@@ -234,7 +236,21 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	})
 	// Read now: a timeout that has not fired yet will fire later, after the run is over.
 	if ctx.Err() == nil {
-		return err
+		if err != nil || !client.BackgroundPending(streamed) {
+			return err
+		}
+		// The run answered but left work going in the background: show what became of it.
+		bgCtx, cancelBg := context.WithTimeout(ctx, 30*time.Second)
+		defer cancelBg()
+		after, err := c.WaitForBackground(bgCtx, runID, seen, 200*time.Millisecond)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "\nin the background, after the response (from GET /api/runs/%s/events):\n", runID)
+		for _, e := range after {
+			fmt.Fprintln(stdout, client.FormatEvent(e))
+		}
+		return nil
 	}
 
 	// Cancelling is the point of the demo, not a failure of the command.

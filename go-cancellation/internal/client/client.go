@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -50,9 +51,43 @@ func (c *Client) Activity(ctx context.Context) ([]store.ActiveQuery, error) {
 	return out, nil
 }
 
-// WaitForFinish polls a run's timeline every interval until the run has finished, and returns the events
+// WaitForFinish polls a run's timeline every interval until its request has finished, and returns the events
 // after the first seen ones: what happened on the server after this client stopped reading the stream.
 func (c *Client) WaitForFinish(ctx context.Context, runID string, seen int, interval time.Duration) ([]timeline.Event, error) {
+	return c.waitFor(ctx, runID, seen, interval, timeline.LayerHTTP)
+}
+
+// WaitForBackground polls a run's timeline every interval until the background work it started has
+// finished, and returns the events after the first seen ones: what that work did after the response.
+func (c *Client) WaitForBackground(ctx context.Context, runID string, seen int, interval time.Duration) ([]timeline.Event, error) {
+	return c.waitFor(ctx, runID, seen, interval, timeline.LayerApp)
+}
+
+// BackgroundPending reports whether events show detached work that started but has not ended yet: work
+// the run left going in the background when it answered.
+func BackgroundPending(events []timeline.Event) bool {
+	running := map[string]bool{}
+	for _, e := range events {
+		if e.Layer != timeline.LayerApp || !e.Detached || e.Step == "" {
+			continue
+		}
+		switch e.Kind {
+		case timeline.KindStart:
+			running[e.Step] = true
+		case timeline.KindDone, timeline.KindCancelled, timeline.KindError:
+			running[e.Step] = false
+		}
+	}
+	for _, r := range running {
+		if r {
+			return true
+		}
+	}
+	return false
+}
+
+// waitFor polls a run's timeline until layer has recorded a finished event.
+func (c *Client) waitFor(ctx context.Context, runID string, seen int, interval time.Duration, layer timeline.Layer) ([]timeline.Event, error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -60,8 +95,8 @@ func (c *Client) WaitForFinish(ctx context.Context, runID string, seen int, inte
 		if err := c.getJSON(ctx, "/api/runs/"+url.PathEscape(runID)+"/events", &events); err != nil {
 			return nil, fmt.Errorf("reading run %s: %w", runID, err)
 		}
-		if n := len(events); n > 0 && events[n-1].Kind == timeline.KindFinished {
-			return events[min(seen, n):], nil
+		if slices.ContainsFunc(events, func(e timeline.Event) bool { return e.Layer == layer && e.Kind == timeline.KindFinished }) {
+			return events[min(seen, len(events)):], nil
 		}
 		select {
 		case <-ctx.Done():

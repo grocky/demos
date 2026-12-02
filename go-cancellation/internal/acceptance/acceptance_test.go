@@ -141,7 +141,9 @@ func waitForFinish(t *testing.T, hub *timeline.Hub, runID string) {
 	timeout := time.After(30 * time.Second)
 	for {
 		events, changed := run.Since(0)
-		if slices.ContainsFunc(events, func(e timeline.Event) bool { return e.Kind == timeline.KindFinished }) {
+		if slices.ContainsFunc(events, func(e timeline.Event) bool {
+			return e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindFinished
+		}) {
 			return
 		}
 		select {

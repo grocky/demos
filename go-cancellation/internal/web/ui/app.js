@@ -135,6 +135,7 @@ async function startRun() {
   }
   let runId = null;
   seen = 0;
+  streamed = [];
 
   try {
     const resp = await fetch("/api/runs", {
@@ -150,6 +151,7 @@ async function startRun() {
     runId = resp.headers.get("X-Run-Id");
     $("run-id").textContent = runId;
     await readStream(resp.body);
+    if (backgroundPending(streamed)) await showBackground(runId);
   } catch (err) {
     if (err.name === "AbortError") {
       clientEvent("cancelled", abortReason);
@@ -168,6 +170,34 @@ async function startRun() {
 }
 
 let seen = 0; // server events received on the stream for the current run
+let streamed = []; // those events
+
+// backgroundPending reports whether the stream showed detached work that started but had not ended when the
+// run answered: work it left going in the background. Matches the CLI's client.BackgroundPending.
+function backgroundPending(events) {
+  const running = {};
+  for (const e of events) {
+    if (e.layer !== "app" || !e.detached || !e.step) continue;
+    if (e.kind === "start") running[e.step] = true;
+    if (["done", "cancelled", "error"].includes(e.kind)) running[e.step] = false;
+  }
+  return Object.values(running).some(Boolean);
+}
+
+// showBackground waits for the run's background work to finish and shows what it did after the response.
+async function showBackground(runId) {
+  for (let i = 0; i < 150; i++) {
+    const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/events`);
+    if (!resp.ok) return;
+    const events = await resp.json();
+    if (events.some((e) => e.layer === "app" && e.kind === "finished")) {
+      addSeparator(`In the background, after the response (from GET /api/runs/${runId}/events):`);
+      events.slice(seen).forEach(addEvent);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
 
 // showAfterHangUp fetches what the server recorded after the client stopped listening: the cancellation
 // landing in each layer, and any work that carried on regardless.
@@ -176,7 +206,7 @@ async function showAfterHangUp(runId) {
     const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/events`);
     if (!resp.ok) return;
     const events = await resp.json();
-    if (events.length && events[events.length - 1].kind === "finished") {
+    if (events.some((e) => e.layer === "http" && e.kind === "finished")) {
       addSeparator(`After the client hung up (from GET /api/runs/${runId}/events):`);
       events.slice(seen).forEach(addEvent);
       return;
@@ -237,6 +267,7 @@ async function readStream(body) {
 function handleLine(line) {
   if (line.type === "event") {
     seen++;
+    streamed.push(line.event);
     addEvent(line.event);
     return;
   }
