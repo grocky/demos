@@ -19,9 +19,19 @@ function selectedScenario() {
 function showDescription() {
   const s = selectedScenario();
   $("description").textContent = s ? s.description : "";
-  const after = s && s.knobs.clientCancelAfter;
-  $("auto-cancel").textContent = after ? `The client will cancel automatically after ${after}.` : "";
+  const notes = [];
+  if (s && s.knobs.clientCancelAfter) notes.push(`The client will cancel automatically after ${s.knobs.clientCancelAfter}.`);
+  if (s && s.knobs.clientTimeout) {
+    notes.push(`The client gives up after ${s.knobs.clientTimeout}` +
+      (s.knobs.propagateDeadline ? `, and sends that deadline to the server in ${DEADLINE_HEADER}.` : ", without telling the server."));
+  }
+  $("auto-cancel").textContent = notes.join(" ");
 }
+
+const DEADLINE_HEADER = "X-Request-Deadline";
+// How much earlier than its own deadline the client asks the server to stop, so the answer can travel back.
+// Matches the CLI's client.DeadlineMargin.
+const DEADLINE_MARGIN_MS = 250;
 
 // parseDuration understands the Go duration strings the server uses for knobs ("1.5s", "250ms", "1m30s").
 function parseDuration(s) {
@@ -91,17 +101,29 @@ async function startRun() {
   setRunning(true);
   clientEvent("start", "fetch POST /api/runs");
 
-  // The scenario's automatic client cancel, with any override from the knobs box applied.
-  const overridden = knobs && "clientCancelAfter" in knobs;
-  const cancelAfter = parseDuration(overridden ? knobs.clientCancelAfter : selectedScenario().knobs.clientCancelAfter);
+  // The client-side knobs: the scenario's, with any override from the knobs box applied.
+  const knob = (name) => (knobs && name in knobs ? knobs[name] : selectedScenario().knobs[name]);
+  let abortReason = "AbortController.abort(): connection closed";
+  const cancelAfter = parseDuration(knob("clientCancelAfter"));
   const autoCancel = cancelAfter ? setTimeout(() => controller.abort(), cancelAfter) : null;
+  const timeout = parseDuration(knob("clientTimeout"));
+  const timer = timeout
+    ? setTimeout(() => {
+        abortReason = `the client's own ${knob("clientTimeout")} timeout: connection closed`;
+        controller.abort();
+      }, timeout)
+    : null;
+  const headers = { "Content-Type": "application/json" };
+  if (timeout && knob("propagateDeadline")) {
+    headers[DEADLINE_HEADER] = new Date(Date.now() + timeout - DEADLINE_MARGIN_MS).toISOString();
+  }
   let runId = null;
   seen = 0;
 
   try {
     const resp = await fetch("/api/runs", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({ scenario: $("scenario").value, knobs }),
       signal: controller.signal,
     });
@@ -114,7 +136,7 @@ async function startRun() {
     await readStream(resp.body);
   } catch (err) {
     if (err.name === "AbortError") {
-      clientEvent("cancelled", "AbortController.abort(): connection closed");
+      clientEvent("cancelled", abortReason);
       $("result").textContent = "Cancelled by the client.";
       if (runId) await showAfterHangUp(runId);
     } else {
@@ -122,6 +144,7 @@ async function startRun() {
     }
   } finally {
     clearTimeout(autoCancel);
+    clearTimeout(timer);
     setRunning(false);
     controller = null;
   }
