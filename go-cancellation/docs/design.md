@@ -249,8 +249,9 @@ when the knobs are validated. The deliberately wrong code lives only in `unpropa
 
 ### Calling work that has no context
 
-The scoring step (step 3) has the signature `Score(data CustomerData) Score`: no context, CPU-bound for a
-configurable duration. The `ScoreMode` knob picks how the app calls it:
+The scoring step (step 3) is `scoring.Scorer.Score(in scoring.Input) int`: no context, CPU-bound for a
+configurable duration (the step's delay knob), spinning rather than sleeping so the CPU really is busy. The
+`ScoreMode` knob picks how the app calls it, and defaults to `cooperative`:
 
 | ScoreMode | Code | Caller responsive? | Work stops? | Leaks? |
 |---|---|---|---|---|
@@ -272,9 +273,9 @@ to the other.
 | `dropped-context` | `Propagation[app-store]=drop`; orders delay 5s; client cancels at 1s | Client is told "cancelled" at 1s. The orders query stays in `pg_stat_activity` until 5s, holding a pool connection. Nothing failed, so the app then saves the report for nobody. Timeline flags all of it as orphaned work. The audit records the run as `ok`: with the context dropped, the server cannot tell its client left. | `client-abort` |
 | `non-context-api` | `Propagation[store-driver]=no-ctx-api`; same timing | Identical outcome to `dropped-context`, from code that *looks* correct: the store still calls `QueryContext(ctx, ...)`, but on a wrapper that calls `db.Query` (and `db.Begin` for the save). The excerpt shows the one-word diff. Mentions the `noctx` and `contextcheck` linters. | `client-abort` |
 | `severed-chain` | `Propagation[http-app]=new-root`; `RequestTimeout=2s`; fan-out delay 10s; client cancels at 1s | Neither the client cancel (1s) nor the request timeout (2s) reaches the app. The fan-out queries are still in `pg_stat_activity` after the hang-up, and stop only when the inner 5s timeout fires. The inner timeout is shorter than the queries so the run ends in seconds rather than tens of seconds. | `severed-chain-fixed`: `Propagation[http-app]=derived-timeout`, `WithTimeout(ctx, 5s)`; the hang-up at 1s reaches every query |
-| `uncancellable-step` | `ScoreMode=blocking`; scoring 6s; client cancels at 1s | Cancellation is **late, not lost**: the handler sits in `Score` until 6s, then step 4 sees the cancelled ctx and stops at once. One no-ctx call delays cancellation for the whole chain. | `cooperative-step` |
-| `abandon-uncancellable` | `ScoreMode=abandon`; same timing | The caller returns at 1s. The "busy scorers" gauge and goroutine count stay up until 6s, then drop. Responsive, but not free. | `cooperative-step` |
-| `abandon-leak` | `ScoreMode=abandon-leaky`; same timing | Caller returns at 1s. At 6s scoring finishes, the goroutine blocks on send, and the goroutine count **never comes back down**. Each run adds one more. | `abandon-uncancellable` (buffered channel) |
+| `uncancellable-step` | `ScoreMode=blocking`; scoring 3s, starting at about 350ms; client cancels at 1s | Cancellation is **late, not lost**: the handler sits in `Score` until about 3.4s, then step 4 sees the cancelled ctx and stops at once. One no-ctx call delays cancellation for the whole chain. | `cooperative-step` |
+| `abandon-uncancellable` | `ScoreMode=abandon`; same timing | The caller returns at 1s. The "busy scorers" and "scoring goroutines" gauges stay up until about 3.4s, when scoring finishes for nobody (an orphaned `done`), then drop. Responsive, but not free. | `cooperative-step` |
+| `abandon-leak` | `ScoreMode=abandon-leaky`; same timing | Caller returns at 1s. At about 3.4s scoring finishes and "busy scorers" drops, but the goroutine blocks on send, and "scoring goroutines" **never comes back down**. Each run adds one more. | `abandon-uncancellable` (buffered channel) |
 | `cooperative-step` | `ScoreMode=cooperative`; same timing | Scoring stops within ~10ms of the cancel; nothing outlives the request. | (the fix) |
 | `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; notify delay 1s; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. The CLI and UI keep reading the timeline after the response and show the notification cancelled about 100ms later. | `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
 | `pool-exhaustion` | Load run: 20 concurrent `dropped-context` runs, each cancelled at 500ms, pool `MaxOpenConns=5`; one `happy-path` run every second alongside | The "why it matters in production" moment. Orphaned queries hold every connection, so healthy `happy-path` runs wait for a connection: their latency jumps from ~50ms to seconds. Pool stats show `WaitCount` and `WaitDuration` climbing. | Same load with `client-abort`: the pool frees in milliseconds and healthy latency stays flat |
@@ -333,7 +334,8 @@ checking a run.
 - Every query carries an SQL comment naming its step (`/* canceldemo:orders */ SELECT ...`), so a row in
   `pg_stat_activity` says which step it belongs to. The acceptance suite uses that to check which steps'
   queries are still running 300ms after the client hangs up (`OutliveClient`), the audit excepted.
-- `GET /api/runtime` reports goroutine count, busy scorers, and `sql.DBStats` for each pool (`OpenConnections`,
+- `GET /api/runtime` reports goroutine count, busy scorers, scoring goroutines (started by the abandon modes
+  and not yet exited), and `sql.DBStats` for each pool (`OpenConnections`,
   `InUse`, `WaitCount`, `WaitDuration`). The UI shows them as live gauges.
 - `canceldemo load` drives the concurrent runs for `pool-exhaustion` and prints healthy-run latency as it goes.
 
@@ -451,7 +453,7 @@ accepts requests from a loopback address.
 | `POST /api/runs` | Start a run. Body: `{"scenario": "...", "knobs": {...overrides}}`. Optional header `X-Request-Deadline` (RFC 3339 with ms). Streams NDJSON events. |
 | `GET /api/runs/{id}/events` | Full timeline for a recent run, including events after the client left. |
 | `GET /api/db/activity` | Current demo queries from `pg_stat_activity`. |
-| `GET /api/runtime` | Goroutine count, busy scorers, connection pool stats. |
+| `GET /api/runtime` | Goroutine count, busy scorers, scoring goroutines, connection pool stats. |
 | `POST /api/admin/shutdown` | Trigger graceful shutdown (only with `--allow-shutdown`). |
 
 ### CLI
@@ -554,7 +556,7 @@ Core logic is test-driven (red, green, refactor), black-box where practical, tab
 | `timeline` | Hub records and replays events in order; concurrent emitters (`-race`); bounded history. | no |
 | `report` | Hand-written fake `Store` that blocks on `ctx.Done()` or a delay. One table case per cancellation type: asserts returned error, `context.Cause`, which steps were cancelled, that `AfterFunc` cleanup ran once, that audit is written after cancel. Uses `testing/synctest` so timeouts run on a fake clock and tests stay fast and deterministic. | no |
 | `scoring` | `ScoreContext` stops within one chunk of cancel and returns `ctx.Err()`; `Score` and `ScoreContext` produce the same result when not cancelled. | no |
-| `report`, section 6 modes | Same fake `Store`, one table case per `Propagation` and `ScoreMode` value. Each asserts two times: when the caller got its answer, and when the underlying work actually stopped (the fake records both). For `abandon-leaky`, the test uses `synctest.Wait` to show the scoring goroutine is still blocked on its send after the caller returned, then drains it so the bubble can exit. That documents the leak instead of hiding it. | no |
+| `report`, section 6 modes | Same fake `Store`, one table case per `Propagation` and `ScoreMode` value. Each asserts two times: when the caller got its answer, and when the underlying work actually stopped (the fake records both). Scoring uses a fake scorer that takes its work on the fake clock. `abandon-leaky` cannot run in a `synctest` bubble, which cannot end while one of its goroutines is blocked, and nothing outside the service can drain the channel it leaked. So that one test runs on the real clock with short timings, and shows the scoring goroutine still there after scoring ended. The leak lasts as long as the test binary, which documents it instead of hiding it. | no |
 | `web` | `httptest`: NDJSON streaming and flush; client disconnect cancels the handler ctx; `X-Request-Deadline` parsing (table: valid, past, malformed); request timeout maps to 504; shutdown refuses new runs and cancels in-flight runs after the grace period. | no (fake app) |
 | `store` | Integration tests against real Postgres: cancel during `pg_sleep` returns an error wrapping `context.Canceled` and the backend leaves `pg_stat_activity`; cancel mid-transaction leaves no rows; injected failure raises. Skipped unless `CANCELDEMO_TEST_DATABASE_URL` is set; `make test-integration` starts the DB and sets it. | yes |
 | End to end | The scenario catalog *is* the acceptance suite: every scenario runs through the real server and store, and its `Expectation` is asserted against the recorded timeline. For the section 6 scenarios that includes orphaned-event duration, whether the query outlived the client in `pg_stat_activity`, and goroutine count after the run. `pool-exhaustion` asserts that healthy-probe latency rises with `dropped-context` load and stays flat with `client-abort` load, with generous bounds to avoid flakiness. | yes |
