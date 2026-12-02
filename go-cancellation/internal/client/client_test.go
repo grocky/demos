@@ -1,0 +1,120 @@
+package client_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/grocky/demos/go-cancellation/internal/client"
+	"github.com/grocky/demos/go-cancellation/internal/timeline"
+	"github.com/grocky/demos/go-cancellation/internal/web"
+)
+
+func TestRunDeliversEachLineAsItArrives(t *testing.T) {
+	t.Parallel()
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("X-Run-Id", "run-1")
+		fmt.Fprintln(w, `{"type":"event","event":{"layer":"http","kind":"start","elapsed":0}}`)
+		fmt.Fprintln(w, `{"type":"result","report":{"customer":{"id":1,"name":"Ada Lovelace"}}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	var lines []web.RunLine
+	c := client.New(srv.URL, srv.Client())
+	runID, err := c.Run(t.Context(), web.StartRunRequest{Scenario: "happy-path"}, func(l web.RunLine) {
+		lines = append(lines, l)
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if runID != "run-1" {
+		t.Errorf("Run() run ID = %q, want %q", runID, "run-1")
+	}
+	if !strings.Contains(gotBody, `"scenario":"happy-path"`) {
+		t.Errorf("server received body %s, want it to name the scenario", gotBody)
+	}
+	if len(lines) != 2 || lines[0].Event.Layer != timeline.LayerHTTP || lines[1].Report.Customer.Name != "Ada Lovelace" {
+		t.Errorf("Run() delivered %+v, want the event then the result", lines)
+	}
+}
+
+func TestRunReportsServerRejections(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unknown scenario nope", http.StatusBadRequest)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := client.New(srv.URL, srv.Client()).Run(t.Context(), web.StartRunRequest{Scenario: "nope"}, func(web.RunLine) {})
+	if err == nil || !strings.Contains(err.Error(), "unknown scenario nope") {
+		t.Errorf("Run() error = %v, want the server's message", err)
+	}
+}
+
+func TestRunStopsWhenItsContextIsCancelled(t *testing.T) {
+	t.Parallel()
+	serverSawHangUp := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, `{"type":"event","event":{"layer":"http","kind":"start","elapsed":0}}`)
+		http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+		close(serverSawHangUp)
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	_, err := client.New(srv.URL, srv.Client()).Run(ctx, web.StartRunRequest{Scenario: "happy-path"}, func(web.RunLine) {
+		cancel() // give up as soon as the first line arrives
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Run() error = %v, want context.Canceled", err)
+	}
+	select {
+	case <-serverSawHangUp:
+	case <-time.After(2 * time.Second):
+		t.Errorf("server's request context was not cancelled within 2s of the client giving up")
+	}
+}
+
+func TestFormatEvent(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		event timeline.Event
+		want  string
+	}{
+		{
+			name:  "start",
+			event: timeline.Event{Elapsed: 1500 * time.Millisecond, Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindStart},
+			want:  "  1500ms  db      orders           start",
+		},
+		{
+			name: "cancelled with cause and message",
+			event: timeline.Event{Elapsed: 2 * time.Millisecond, Layer: timeline.LayerApp, Step: "orders", Kind: timeline.KindCancelled,
+				Err: "context canceled", Cause: "client went away", Message: "ERROR: canceling statement"},
+			want: "     2ms  app     orders           cancelled  context canceled · cause: client went away · ERROR: canceling statement",
+		},
+		{
+			name:  "orphaned",
+			event: timeline.Event{Elapsed: 8 * time.Second, Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindDone, Orphaned: true},
+			want:  "  8000ms  db      orders           done       (orphaned: nobody is waiting)",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := client.FormatEvent(tc.event); got != tc.want {
+				t.Errorf("FormatEvent(%+v) =\n%q\nwant\n%q", tc.event, got, tc.want)
+			}
+		})
+	}
+}
