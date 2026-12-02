@@ -109,6 +109,11 @@ func TestFormatEvent(t *testing.T) {
 			event: timeline.Event{Elapsed: 8 * time.Second, Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindDone, Orphaned: true},
 			want:  "  8000ms  db      orders           done       (orphaned: nobody is waiting)",
 		},
+		{
+			name:  "detached",
+			event: timeline.Event{Elapsed: 2600 * time.Millisecond, Layer: timeline.LayerApp, Step: "audit", Kind: timeline.KindDone, Detached: true},
+			want:  "  2600ms  app     audit            done       (detached: outlives the caller on purpose)",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

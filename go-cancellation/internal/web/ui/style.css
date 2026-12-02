@@ -9,6 +9,7 @@
   --cancelled: #9a6700;
   --error: #cf222e;
   --orphaned: #fff1e5;
+  --detached: #ddf4ff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -22,6 +23,7 @@
     --cancelled: #d29922;
     --error: #f85149;
     --orphaned: #2d1f0f;
+    --detached: #0c2d48;
   }
 }
 
@@ -83,6 +85,7 @@ th { color: var(--muted); font-weight: 600; }
 .kind-cancelled td:nth-child(4) { color: var(--cancelled); font-weight: 600; }
 .kind-error td:nth-child(4) { color: var(--error); font-weight: 600; }
 .orphaned { background: var(--orphaned); }
+.detached { background: var(--detached); }
 
 .result { margin-top: 1rem; font-weight: 600; }
 

@@ -139,6 +139,9 @@ func FormatEvent(e timeline.Event) string {
 	if e.Orphaned {
 		detail = append(detail, "(orphaned: nobody is waiting)")
 	}
+	if e.Detached {
+		detail = append(detail, "(detached: outlives the caller on purpose)")
+	}
 	line := fmt.Sprintf("%6dms  %-6s  %-15s  %-9s  %s",
 		e.Elapsed.Milliseconds(), e.Layer, e.Step, e.Kind, strings.Join(detail, " · "))
 	return strings.TrimRight(line, " ")

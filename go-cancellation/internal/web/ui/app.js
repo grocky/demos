@@ -34,8 +34,14 @@ function parseDuration(s) {
 
 function addEvent(e) {
   const row = document.createElement("tr");
-  row.className = `kind-${e.kind}` + (e.orphaned ? " orphaned" : "");
-  const detail = [e.err, e.cause && `cause: ${e.cause}`, e.message].filter(Boolean).join(" · ");
+  row.className = `kind-${e.kind}` + (e.orphaned ? " orphaned" : "") + (e.detached ? " detached" : "");
+  const detail = [
+    e.err,
+    e.cause && `cause: ${e.cause}`,
+    e.message,
+    e.orphaned && "(orphaned: nobody is waiting)",
+    e.detached && "(detached: outlives the caller on purpose)",
+  ].filter(Boolean).join(" · ");
   const cells = [(e.elapsed / 1e6).toFixed(0), e.layer, e.step || "", e.kind, detail];
   cells.forEach((text, i) => {
     const td = document.createElement("td");
