@@ -351,3 +351,65 @@ func TestRequestTimeoutCancelsTheRunWithItsCause(t *testing.T) {
 		t.Errorf("result cause = %q, want the request timeout and its limit", last.Cause)
 	}
 }
+
+func TestRequestDeadlineHeader(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		deadline   func() string
+		wantStatus int
+	}{
+		{name: "malformed", deadline: func() string { return "tomorrow-ish" }, wantStatus: http.StatusBadRequest},
+		{name: "already passed", deadline: func() string { return time.Now().Add(-time.Second).Format(time.RFC3339Nano) },
+			wantStatus: http.StatusGatewayTimeout},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, gen, _ := newTestServer(t, nil)
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/runs",
+				strings.NewReader(`{"scenario": "happy-path"}`))
+			req.Header.Set("X-Request-Deadline", tc.deadline())
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatalf("POST /api/runs error = %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.wantStatus {
+				t.Errorf("POST /api/runs with X-Request-Deadline %s = %d, want %d", tc.name, resp.StatusCode, tc.wantStatus)
+			}
+			select {
+			case req := <-gen.gotReq:
+				t.Errorf("generator started with %+v, want no work done for a rejected deadline", req)
+			default:
+			}
+		})
+	}
+}
+
+func TestRequestDeadlineHeaderCancelsTheRunWithItsCause(t *testing.T) {
+	t.Parallel()
+	srv, gen, _ := newTestServer(t, make(chan struct{})) // the generator only returns when its context ends
+
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/api/runs",
+		strings.NewReader(`{"scenario": "happy-path"}`))
+	req.Header.Set("X-Request-Deadline", time.Now().Add(150*time.Millisecond).Format(time.RFC3339Nano))
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/runs error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	var last web.RunLine
+	lines := bufio.NewScanner(resp.Body)
+	for lines.Scan() {
+		last = decodeLine(t, lines.Bytes())
+	}
+
+	if err := <-gen.gotErr; !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("generator's context ended with %v, want context.DeadlineExceeded", err)
+	}
+	if last.Type != "result" || !strings.HasPrefix(last.Cause, web.ErrClientDeadline.Error()) {
+		t.Errorf("result line = %+v, want a result whose cause is the client's deadline", last)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/report"
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
@@ -23,6 +24,14 @@ var uiFiles embed.FS
 
 // ErrRequestTimeout is the cause recorded when a run takes longer than the server allows.
 var ErrRequestTimeout = errors.New("request timeout")
+
+// ErrClientDeadline is the cause recorded when a run reaches the deadline its client sent in the
+// X-Request-Deadline header.
+var ErrClientDeadline = errors.New("client deadline")
+
+// DeadlineHeader carries the client's deadline for a run, as an RFC 3339 timestamp. Unlike a client hanging
+// up, a deadline does not cross the process boundary by itself: the client has to send it.
+const DeadlineHeader = "X-Request-Deadline"
 
 // Generator is what the HTTP layer needs from the app layer.
 type Generator interface {
@@ -138,6 +147,16 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	if body.CustomerID == 0 {
 		body.CustomerID = 1
 	}
+	deadline, hasDeadline, err := clientDeadline(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if hasDeadline && !time.Now().Before(deadline) {
+		// The client has already given up: starting the work would be for nobody.
+		http.Error(w, "X-Request-Deadline has already passed", http.StatusGatewayTimeout)
+		return
+	}
 
 	runID := rand.Text()
 	run := s.hub.StartRun(runID)
@@ -148,6 +167,15 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, limit,
 			fmt.Errorf("%w: the server allows %s per run", ErrRequestTimeout, limit))
+		defer cancel()
+	}
+	if hasDeadline {
+		// The client's deadline, sent across the process boundary. With it the server stops at the moment
+		// the client gives up, knows why, and no longer depends on the hang-up reaching it.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadlineCause(ctx, deadline,
+			fmt.Errorf("%w: %s, %s from the start of the run", ErrClientDeadline, DeadlineHeader,
+				time.Until(deadline).Round(time.Millisecond)))
 		defer cancel()
 	}
 	s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindStart, Message: "scenario " + sc.Name})
@@ -190,6 +218,19 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// clientDeadline reads the client's deadline from the DeadlineHeader, if it sent one.
+func clientDeadline(r *http.Request) (time.Time, bool, error) {
+	h := r.Header.Get(DeadlineHeader)
+	if h == "" {
+		return time.Time{}, false, nil
+	}
+	d, err := time.Parse(time.RFC3339Nano, h)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("invalid %s: %w", DeadlineHeader, err)
+	}
+	return d, true, nil
 }
 
 // lineWriter writes a run's stream, remembering how many of its events have been sent.
