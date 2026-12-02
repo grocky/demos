@@ -27,6 +27,9 @@ const (
 	// StepAudit records how the run ended. It runs detached from the run's cancellation, so it happens
 	// however the run ends.
 	StepAudit Step = "audit"
+	// StepNotify tells the customer their report is ready. The app starts it in the background once the
+	// report is saved, and does not wait for it before answering.
+	StepNotify Step = "notify"
 	// StepCleanup is not a query: it is the cleanup the app registers with context.AfterFunc, which runs
 	// only if the run is cancelled.
 	StepCleanup Step = "cleanup"
@@ -49,14 +52,23 @@ const (
 	ModePropagate Mode = "propagate"  // passes ctx on: correct, and the default
 	ModeDrop      Mode = "drop"       // passes context.Background() instead
 	ModeNoCtxAPI  Mode = "no-ctx-api" // calls db.Query instead of db.QueryContext
+	// ModeNewRoot wraps the call in a timeout on a fresh root, context.WithTimeout(context.Background(), ...):
+	// the timeout works, but the caller's cancellation and deadline no longer reach the work.
+	ModeNewRoot Mode = "new-root"
+	// ModeDerivedTimeout is the fix for ModeNewRoot: the same timeout, derived from ctx, so it can only
+	// shorten the caller's.
+	ModeDerivedTimeout Mode = "derived-timeout"
+	// ModeRequestCtx hands work that must outlive the request the request's own context, which ends when
+	// the handler returns.
+	ModeRequestCtx Mode = "request-ctx"
 )
 
 // modesAt lists the mistakes each boundary can show, besides propagating correctly.
 var modesAt = map[Boundary][]Mode{
-	BoundaryHTTPApp:       nil,
+	BoundaryHTTPApp:       {ModeNewRoot, ModeDerivedTimeout},
 	BoundaryAppStore:      {ModeDrop},
 	BoundaryStoreDriver:   {ModeNoCtxAPI},
-	BoundaryAppBackground: nil,
+	BoundaryAppBackground: {ModeRequestCtx},
 }
 
 // Duration is a time.Duration that reads and writes as a Go duration string ("1.5s") in JSON, so knobs are
