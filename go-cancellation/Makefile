@@ -29,9 +29,10 @@ test-integration: db-up ## Run unit and Postgres integration tests
 	CANCELDEMO_TEST_DATABASE_URL='$(DATABASE_URL)' go test -race -count=1 ./...
 
 .PHONY: lint
-lint: ## Check formatting and run go vet
+lint: ## Check formatting and run go vet and staticcheck
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
 	go vet ./...
+	staticcheck ./...
 
 .PHONY: serve
 serve: build ## Run the server with the UI on :8080
