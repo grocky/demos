@@ -77,6 +77,9 @@ type Knobs struct {
 	// PropagateDeadline makes the client send its deadline to the server, which then enforces it itself.
 	// Without it the server only finds out that the client hung up.
 	PropagateDeadline bool `json:"propagateDeadline,omitempty"`
+	// ShutdownServerAfter is when the client asks the server to shut down, through the admin endpoint (the
+	// server must run with --allow-shutdown). Zero means it never does. Only the client acts on it.
+	ShutdownServerAfter Duration `json:"shutdownServerAfter,omitempty"`
 }
 
 // WithOverrides returns a copy of k with the knobs present in raw (a JSON object) replaced. Empty or null raw

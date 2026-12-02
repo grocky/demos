@@ -6,7 +6,8 @@ package acceptance_test
 import (
 	"context"
 	"log/slog"
-	"net/http/httptest"
+	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strings"
@@ -31,7 +32,7 @@ func TestScenarios(t *testing.T) {
 	for _, sc := range scenario.Catalog() {
 		t.Run(sc.Name, func(t *testing.T) {
 			t.Parallel()
-			st, c := startServer(t, dbURL, "canceldemo-acceptance-"+sc.Name)
+			st, hub, c := startServer(t, dbURL, "canceldemo-acceptance-"+sc.Name)
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -42,6 +43,11 @@ func TestScenarios(t *testing.T) {
 				var cancelTimeout context.CancelFunc
 				ctx, cancelTimeout = context.WithTimeout(ctx, timeout)
 				defer cancelTimeout()
+			}
+
+			shutdownErr := make(chan error, 1)
+			if after := sc.Knobs.ShutdownServerAfter.Std(); after > 0 {
+				time.AfterFunc(after, func() { shutdownErr <- c.Shutdown(t.Context()) })
 			}
 
 			var result *web.RunLine
@@ -57,10 +63,13 @@ func TestScenarios(t *testing.T) {
 				t.Fatalf("Run(%s) did not start: %v", sc.Name, err)
 			}
 
-			events, err := c.WaitForFinish(t.Context(), runID, 0, 50*time.Millisecond)
-			if err != nil {
-				t.Fatalf("WaitForFinish(%s) error = %v", runID, err)
+			if sc.Knobs.ShutdownServerAfter > 0 {
+				if err := <-shutdownErr; err != nil {
+					t.Fatalf("Shutdown() error = %v", err)
+				}
 			}
+			// Read the timeline from the hub, not the API: after a shutdown there is no server to ask.
+			events := waitForFinish(t, hub, runID)
 
 			checkOutcome(t, sc.Expect, result, hungUp)
 			checkSteps(t, sc.Expect, events)
@@ -69,13 +78,19 @@ func TestScenarios(t *testing.T) {
 			checkSaved(t, sc.Expect, st, runID)
 			checkAudited(t, st, runID, events, hungUp)
 			checkCleanedUp(t, sc.Expect, events)
+			if sc.Knobs.ShutdownServerAfter > 0 {
+				checkDrainedBeforeCancelling(t, events)
+			}
 		})
 	}
 }
 
-// startServer wires the real layers together behind an HTTP server, with a store whose connections carry
-// appName so this scenario's pg_stat_activity checks only see its own queries.
-func startServer(t *testing.T, dbURL, appName string) (*store.Store, *client.Client) {
+// drainTimeout is how long each scenario's server lets runs in flight finish when it shuts down.
+const drainTimeout = time.Second
+
+// startServer serves the real layers the way `canceldemo serve --allow-shutdown` does, with a store whose
+// connections carry appName so this scenario's pg_stat_activity checks only see its own queries.
+func startServer(t *testing.T, dbURL, appName string) (*store.Store, *timeline.Hub, *client.Client) {
 	t.Helper()
 	hub := timeline.NewHub(10)
 	st, err := store.Open(t.Context(), dbURL, store.Options{ApplicationName: appName}, hub)
@@ -84,9 +99,61 @@ func startServer(t *testing.T, dbURL, appName string) (*store.Store, *client.Cli
 	}
 	t.Cleanup(func() { st.Close() })
 
-	srv := httptest.NewServer(web.NewServer(report.NewService(st, hub), st, hub, slog.New(slog.DiscardHandler)).Handler())
-	t.Cleanup(srv.Close)
-	return st, client.New(srv.URL, srv.Client())
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() error = %v", err)
+	}
+	ws := web.NewServer(report.NewService(st, hub), st, hub, slog.New(slog.DiscardHandler))
+	ctx, stop := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+	go func() { served <- ws.Serve(ctx, l, web.ServeOptions{DrainTimeout: drainTimeout, AllowShutdown: true}) }()
+	t.Cleanup(func() {
+		stop()
+		if err := <-served; err != nil {
+			t.Errorf("Serve() error = %v", err)
+		}
+	})
+	return st, hub, client.New("http://"+l.Addr().String(), &http.Client{})
+}
+
+// waitForFinish waits for the run's finished event and returns its whole timeline.
+func waitForFinish(t *testing.T, hub *timeline.Hub, runID string) []timeline.Event {
+	t.Helper()
+	run, ok := hub.Run(runID)
+	if !ok {
+		t.Fatalf("hub has no run %s", runID)
+	}
+	timeout := time.After(30 * time.Second)
+	for {
+		events, changed := run.Since(0)
+		if n := len(events); n > 0 && events[n-1].Kind == timeline.KindFinished {
+			return events
+		}
+		select {
+		case <-changed:
+		case <-timeout:
+			t.Fatalf("run %s not finished after 30s: %+v", runID, events)
+		}
+	}
+}
+
+// checkDrainedBeforeCancelling confirms a shutdown went through both phases: the run was told the server
+// was draining, and was cancelled only after the drain timeout.
+func checkDrainedBeforeCancelling(t *testing.T, events []timeline.Event) {
+	t.Helper()
+	var drainedAt, cancelledAt time.Duration = -1, -1
+	for _, e := range events {
+		if e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindInfo && strings.Contains(e.Message, "draining") && drainedAt < 0 {
+			drainedAt = e.Elapsed
+		}
+		if e.Layer == timeline.LayerApp && e.Kind == timeline.KindCancelled && cancelledAt < 0 {
+			cancelledAt = e.Elapsed
+		}
+	}
+	if drainedAt < 0 || cancelledAt < 0 || cancelledAt-drainedAt < drainTimeout {
+		t.Errorf("draining announced at %v, first step cancelled at %v: want cancelling at least %v after draining starts",
+			drainedAt, cancelledAt, drainTimeout)
+	}
 }
 
 func checkOutcome(t *testing.T, want scenario.Expectation, result *web.RunLine, clientCancelled bool) {
