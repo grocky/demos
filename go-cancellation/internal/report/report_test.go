@@ -1,8 +1,11 @@
 package report_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"reflect"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,67 +18,141 @@ import (
 // fakeStore behaves like a well-behaved database: each call takes q.Delay, or returns early with the
 // context's error if the context is cancelled first.
 type fakeStore struct {
-	customers map[int64]report.Customer
-	err       error
+	err error // returned by LoadCustomer after its delay
+}
+
+var (
+	ada      = report.Customer{ID: 1, Name: "Ada Lovelace"}
+	orders   = []report.Order{{ID: 101, TotalCents: 4200}}
+	payments = []report.Payment{{ID: 201, AmountCents: 4200, Method: "card"}}
+	products = []report.Product{{ID: 301, Name: "Analytical Engine manual"}}
+)
+
+func wait(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (f fakeStore) LoadCustomer(ctx context.Context, id int64, q report.Query) (report.Customer, error) {
-	select {
-	case <-time.After(q.Delay):
-	case <-ctx.Done():
-		return report.Customer{}, ctx.Err()
+	if err := wait(ctx, q.Delay); err != nil {
+		return report.Customer{}, err
 	}
 	if f.err != nil {
 		return report.Customer{}, f.err
 	}
-	return f.customers[id], nil
+	return ada, nil
+}
+
+func (fakeStore) Orders(ctx context.Context, id int64, q report.Query) ([]report.Order, error) {
+	if err := wait(ctx, q.Delay); err != nil {
+		return nil, err
+	}
+	return orders, nil
+}
+
+func (fakeStore) Payments(ctx context.Context, id int64, q report.Query) ([]report.Payment, error) {
+	if err := wait(ctx, q.Delay); err != nil {
+		return nil, err
+	}
+	return payments, nil
+}
+
+func (fakeStore) Recommendations(ctx context.Context, id int64, q report.Query) ([]report.Product, error) {
+	if err := wait(ctx, q.Delay); err != nil {
+		return nil, err
+	}
+	return products, nil
 }
 
 var errBoom = errors.New("boom")
 
+func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
+
+func ev(elapsed time.Duration, step scenario.Step, kind timeline.Kind) timeline.Event {
+	return timeline.Event{Elapsed: elapsed, Layer: timeline.LayerApp, Step: string(step), Kind: kind}
+}
+
+func cancelled(elapsed time.Duration, step scenario.Step, cause string) timeline.Event {
+	e := ev(elapsed, step, timeline.KindCancelled)
+	e.Err, e.Cause = "context canceled", cause
+	return e
+}
+
 func TestGenerate(t *testing.T) {
-	ada := report.Customer{ID: 1, Name: "Ada Lovelace"}
 	errClientGone := errors.New("client went away")
+	delays := func(load, orders, payments, recs int) map[scenario.Step]scenario.Duration {
+		return map[scenario.Step]scenario.Duration{
+			scenario.StepLoadCustomer:    scenario.Duration(ms(load)),
+			scenario.StepOrders:          scenario.Duration(ms(orders)),
+			scenario.StepPayments:        scenario.Duration(ms(payments)),
+			scenario.StepRecommendations: scenario.Duration(ms(recs)),
+		}
+	}
 
 	tests := []struct {
 		name        string
 		store       fakeStore
-		delay       time.Duration
+		delays      map[scenario.Step]scenario.Duration
 		cancelAfter time.Duration // 0 = never cancel
 		wantReport  report.Report
 		wantErr     error
 		wantEvents  []timeline.Event
 	}{
 		{
-			name:       "loads the customer",
-			store:      fakeStore{customers: map[int64]report.Customer{1: ada}},
-			delay:      200 * time.Millisecond,
-			wantReport: report.Report{Customer: ada},
+			name:   "loads the customer, then gathers the rest in parallel",
+			delays: delays(200, 300, 250, 400),
+			wantReport: report.Report{
+				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
+			},
 			wantEvents: []timeline.Event{
-				{Elapsed: 0, Layer: timeline.LayerApp, Step: "load-customer", Kind: timeline.KindStart},
-				{Elapsed: 200 * time.Millisecond, Layer: timeline.LayerApp, Step: "load-customer", Kind: timeline.KindDone},
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(200), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(200), scenario.StepOrders, timeline.KindStart),
+				ev(ms(200), scenario.StepPayments, timeline.KindStart),
+				ev(ms(200), scenario.StepRecommendations, timeline.KindStart),
+				ev(ms(450), scenario.StepPayments, timeline.KindDone),
+				ev(ms(500), scenario.StepOrders, timeline.KindDone),
+				ev(ms(600), scenario.StepRecommendations, timeline.KindDone),
 			},
 		},
 		{
-			name:    "reports a store failure",
+			name:    "a failure loading the customer skips the rest",
 			store:   fakeStore{err: errBoom},
-			delay:   100 * time.Millisecond,
+			delays:  delays(100, 300, 300, 300),
 			wantErr: errBoom,
 			wantEvents: []timeline.Event{
-				{Elapsed: 0, Layer: timeline.LayerApp, Step: "load-customer", Kind: timeline.KindStart},
-				{Elapsed: 100 * time.Millisecond, Layer: timeline.LayerApp, Step: "load-customer", Kind: timeline.KindError, Err: "boom"},
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				{Elapsed: ms(100), Layer: timeline.LayerApp, Step: string(scenario.StepLoadCustomer), Kind: timeline.KindError, Err: "boom"},
 			},
 		},
 		{
-			name:        "stops when the caller cancels, and records why",
-			store:       fakeStore{customers: map[int64]report.Customer{1: ada}},
-			delay:       10 * time.Second,
-			cancelAfter: 1500 * time.Millisecond,
+			name:        "cancelling while loading the customer never starts the rest",
+			delays:      delays(10_000, 300, 300, 300),
+			cancelAfter: ms(1500),
 			wantErr:     context.Canceled,
 			wantEvents: []timeline.Event{
-				{Elapsed: 0, Layer: timeline.LayerApp, Step: "load-customer", Kind: timeline.KindStart},
-				{Elapsed: 1500 * time.Millisecond, Layer: timeline.LayerApp, Step: "load-customer", Kind: timeline.KindCancelled,
-					Err: "context canceled", Cause: "client went away"},
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				cancelled(ms(1500), scenario.StepLoadCustomer, "client went away"),
+			},
+		},
+		{
+			name:        "cancelling during the parallel queries stops all three at once",
+			delays:      delays(200, 10_000, 10_000, 10_000),
+			cancelAfter: ms(1500),
+			wantErr:     context.Canceled,
+			wantEvents: []timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(200), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(200), scenario.StepOrders, timeline.KindStart),
+				ev(ms(200), scenario.StepPayments, timeline.KindStart),
+				ev(ms(200), scenario.StepRecommendations, timeline.KindStart),
+				cancelled(ms(1500), scenario.StepOrders, "client went away"),
+				cancelled(ms(1500), scenario.StepPayments, "client went away"),
+				cancelled(ms(1500), scenario.StepRecommendations, "client went away"),
 			},
 		},
 	}
@@ -91,17 +168,12 @@ func TestGenerate(t *testing.T) {
 				}
 
 				svc := report.NewService(tc.store, hub)
-				got, err := svc.Generate(ctx, report.Request{
-					CustomerID: 1,
-					Knobs: scenario.Knobs{Delays: map[scenario.Step]scenario.Duration{
-						scenario.StepLoadCustomer: scenario.Duration(tc.delay),
-					}},
-				})
+				got, err := svc.Generate(ctx, report.Request{CustomerID: 1, Knobs: scenario.Knobs{Delays: tc.delays}})
 
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("Generate() error = %v, want %v", err, tc.wantErr)
 				}
-				if got != tc.wantReport {
+				if !reflect.DeepEqual(got, tc.wantReport) {
 					t.Errorf("Generate() = %+v, want %+v", got, tc.wantReport)
 				}
 				assertEvents(t, run, tc.wantEvents)
@@ -110,17 +182,30 @@ func TestGenerate(t *testing.T) {
 	}
 }
 
+// assertEvents compares events ignoring the order of events recorded at the same instant, since parallel
+// steps record theirs in whatever order the scheduler picks.
 func assertEvents(t *testing.T, run *timeline.Run, want []timeline.Event) {
 	t.Helper()
 	got, _ := run.Since(0)
-	if len(got) != len(want) {
-		t.Fatalf("recorded %d events, want %d:\n got: %+v\nwant: %+v", len(got), len(want), got, want)
+	for i := range got {
+		got[i].RunID = ""
 	}
-	for i := range want {
-		w := want[i]
-		w.RunID = got[i].RunID
-		if got[i] != w {
-			t.Errorf("event %d = %+v, want %+v", i, got[i], w)
-		}
+	byTimeThenStep := func(a, b timeline.Event) int {
+		return cmp.Or(cmp.Compare(a.Elapsed, b.Elapsed), cmp.Compare(a.Step, b.Step), cmp.Compare(a.Kind, b.Kind))
 	}
+	slices.SortFunc(got, byTimeThenStep)
+	want = slices.Clone(want)
+	slices.SortFunc(want, byTimeThenStep)
+
+	if !slices.Equal(got, want) {
+		t.Errorf("recorded events:\n%s\nwant:\n%s", format(got), format(want))
+	}
+}
+
+func format(events []timeline.Event) string {
+	var s string
+	for _, e := range events {
+		s += "  " + e.Elapsed.String() + " " + e.Step + " " + string(e.Kind) + " " + e.Err + " " + e.Cause + "\n"
+	}
+	return s
 }
