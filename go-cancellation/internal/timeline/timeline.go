@@ -43,11 +43,23 @@ type Event struct {
 	Err     string        `json:"err,omitempty"`   // ctx.Err() or the step's error
 	Cause   string        `json:"cause,omitempty"` // context.Cause(ctx), when it differs from Err
 	// Orphaned marks work that went ahead after the run had already ended for its caller: nobody was
-	// waiting for it any more. Cancellations landing late are not orphaned work.
+	// waiting for it any more. Cancellations landing late are not orphaned work, and neither is detached work.
 	Orphaned bool `json:"orphaned,omitempty"`
+	// Detached marks work split off on purpose to outlive its caller, such as an audit write: bounded by its
+	// own timeout and waited for by its owner, unlike orphaned work.
+	Detached bool `json:"detached,omitempty"`
 }
 
-type runIDKey struct{}
+type (
+	runIDKey    struct{}
+	detachedKey struct{}
+)
+
+// WithDetached marks work done under the returned context as detached on purpose, so its events are not
+// mistaken for orphaned work. It labels the work; cutting it off from cancellation is WithoutCancel's job.
+func WithDetached(ctx context.Context) context.Context {
+	return context.WithValue(ctx, detachedKey{}, true)
+}
 
 // WithRunID returns a context carrying the run ID that Emit attributes events to.
 func WithRunID(ctx context.Context, id string) context.Context {
@@ -109,6 +121,7 @@ func (h *Hub) Emit(ctx context.Context, e Event) {
 		return
 	}
 	e.RunID = id
+	e.Detached, _ = ctx.Value(detachedKey{}).(bool)
 	r.add(e)
 }
 
@@ -172,7 +185,7 @@ func (r *Run) add(e Event) {
 	e.Elapsed = time.Since(r.start)
 	// Cancelling and finishing are how a run should respond once its caller has gone; anything else is
 	// work carrying on for nobody.
-	e.Orphaned = r.ended && e.Kind != KindCancelled && e.Kind != KindFinished
+	e.Orphaned = r.ended && !e.Detached && e.Kind != KindCancelled && e.Kind != KindFinished
 	r.events = append(r.events, e)
 	close(r.changed)
 	r.changed = make(chan struct{})

@@ -171,6 +171,31 @@ func TestWorkAfterTheRunEndedIsOrphaned(t *testing.T) {
 	}
 }
 
+func TestDetachedWorkIsNeverOrphaned(t *testing.T) {
+	t.Parallel()
+	hub := timeline.NewHub(10)
+	run := hub.StartRun("run-1")
+	ctx := timeline.WithRunID(t.Context(), "run-1")
+	// Work split off with WithoutCancel on purpose, to outlive its caller: it keeps the context's values.
+	detached := timeline.WithDetached(context.WithoutCancel(ctx))
+
+	hub.Emit(detached, timeline.Event{Kind: timeline.KindStart})
+	run.End()
+	hub.Emit(detached, timeline.Event{Kind: timeline.KindDone})
+	hub.Emit(ctx, timeline.Event{Kind: timeline.KindDone})
+
+	got, _ := run.Since(0)
+	want := []struct{ detached, orphaned bool }{{true, false}, {true, false}, {false, true}}
+	if len(got) != len(want) {
+		t.Fatalf("Since(0) returned %d events, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		if got[i].Detached != w.detached || got[i].Orphaned != w.orphaned {
+			t.Errorf("event %d: detached = %v, orphaned = %v, want %v, %v", i, got[i].Detached, got[i].Orphaned, w.detached, w.orphaned)
+		}
+	}
+}
+
 func TestSinceSignalsWhenNewEventsArrive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub := timeline.NewHub(10)
