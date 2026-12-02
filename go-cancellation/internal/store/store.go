@@ -87,6 +87,55 @@ func (s *Store) LoadCustomer(ctx context.Context, id int64, q report.Query) (c r
 	return c, nil
 }
 
+// Orders returns the customer's orders after sleeping q.Delay on the server.
+func (s *Store) Orders(ctx context.Context, customerID int64, q report.Query) (_ []report.Order, err error) {
+	defer s.observe(ctx, scenario.StepOrders)(&err)
+	return queryAll(ctx, s.db,
+		`SELECT o.id, o.total_cents FROM pg_sleep($2) CROSS JOIN orders o WHERE o.customer_id = $1 ORDER BY o.id`,
+		[]any{customerID, q.Delay.Seconds()},
+		func(rows *sql.Rows, o *report.Order) error { return rows.Scan(&o.ID, &o.TotalCents) })
+}
+
+// Payments returns the customer's payments after sleeping q.Delay on the server.
+func (s *Store) Payments(ctx context.Context, customerID int64, q report.Query) (_ []report.Payment, err error) {
+	defer s.observe(ctx, scenario.StepPayments)(&err)
+	return queryAll(ctx, s.db,
+		`SELECT p.id, p.amount_cents, p.method FROM pg_sleep($2) CROSS JOIN payments p WHERE p.customer_id = $1 ORDER BY p.id`,
+		[]any{customerID, q.Delay.Seconds()},
+		func(rows *sql.Rows, p *report.Payment) error { return rows.Scan(&p.ID, &p.AmountCents, &p.Method) })
+}
+
+// Recommendations returns products recommended for the customer after sleeping q.Delay on the server.
+func (s *Store) Recommendations(ctx context.Context, customerID int64, q report.Query) (_ []report.Product, err error) {
+	defer s.observe(ctx, scenario.StepRecommendations)(&err)
+	return queryAll(ctx, s.db,
+		`SELECT p.id, p.name FROM pg_sleep($2) CROSS JOIN recommendations r JOIN products p ON p.id = r.product_id
+		 WHERE r.customer_id = $1 ORDER BY p.id`,
+		[]any{customerID, q.Delay.Seconds()},
+		func(rows *sql.Rows, p *report.Product) error { return rows.Scan(&p.ID, &p.Name) })
+}
+
+// queryAll runs a query and scans every row into a T.
+func queryAll[T any](ctx context.Context, db *sql.DB, query string, args []any, scan func(*sql.Rows, *T) error) ([]T, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, withContextErr(ctx, err)
+	}
+	defer rows.Close()
+	var out []T
+	for rows.Next() {
+		var v T
+		if err := scan(rows, &v); err != nil {
+			return nil, withContextErr(ctx, err)
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, withContextErr(ctx, err)
+	}
+	return out, nil
+}
+
 // ActiveQuery is a statement currently running on the server for this store's application name.
 type ActiveQuery struct {
 	PID     int           `json:"pid"`

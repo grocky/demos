@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,50 @@ func TestLoadCustomer(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("LoadCustomer(%d) = %+v, want %+v", tc.id, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReportDataQueries(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-report-data")
+	q := report.Query{Delay: 200 * time.Millisecond}
+
+	tests := []struct {
+		name string
+		call func(ctx context.Context) (any, error)
+		want any
+	}{
+		{
+			name: "orders",
+			call: func(ctx context.Context) (any, error) { return s.Orders(ctx, 1, q) },
+			want: []report.Order{{ID: 101, TotalCents: 4200}, {ID: 102, TotalCents: 1999}},
+		},
+		{
+			name: "payments",
+			call: func(ctx context.Context) (any, error) { return s.Payments(ctx, 1, q) },
+			want: []report.Payment{{ID: 201, AmountCents: 4200, Method: "card"}, {ID: 202, AmountCents: 1999, Method: "bank-transfer"}},
+		},
+		{
+			name: "recommendations",
+			call: func(ctx context.Context) (any, error) { return s.Recommendations(ctx, 1, q) },
+			want: []report.Product{{ID: 301, Name: "Analytical Engine manual"}, {ID: 302, Name: "Punched cards (box of 500)"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			start := time.Now()
+			got, err := tc.call(t.Context())
+			if err != nil {
+				t.Fatalf("%s(customer 1) error = %v", tc.name, err)
+			}
+			if took := time.Since(start); took < q.Delay {
+				t.Errorf("%s(delay %v) took %v, want at least the delay", tc.name, q.Delay, took)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("%s(customer 1) = %+v, want %+v", tc.name, got, tc.want)
 			}
 		})
 	}

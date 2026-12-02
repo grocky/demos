@@ -17,6 +17,25 @@ type Customer struct {
 	Name string `json:"name"`
 }
 
+// Order is one of a customer's orders.
+type Order struct {
+	ID         int64 `json:"id"`
+	TotalCents int64 `json:"totalCents"`
+}
+
+// Payment is one of a customer's payments.
+type Payment struct {
+	ID          int64  `json:"id"`
+	AmountCents int64  `json:"amountCents"`
+	Method      string `json:"method"`
+}
+
+// Product is something the customer might buy next.
+type Product struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
 // Report is what a run produces.
 type Report struct {
 	Customer Customer `json:"customer"`
