@@ -2,6 +2,7 @@ package timeline_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -35,6 +36,75 @@ func TestEmitRecordsEventsForTheRunInTheContext(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestEmitOutcomeClassifiesHowAStepEnded(t *testing.T) {
+	t.Parallel()
+	errBoom := errors.New("boom")
+	errClientGone := errors.New("client went away")
+	errPgCancelled := errors.New("ERROR: canceling statement due to user request (SQLSTATE 57014)")
+
+	tests := []struct {
+		name   string
+		cancel error // cause to cancel the context with; nil = not cancelled
+		err    error // what the step returned
+		want   timeline.Event
+	}{
+		{
+			name: "success",
+			want: timeline.Event{Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindDone},
+		},
+		{
+			name: "failure while the context is live",
+			err:  errBoom,
+			want: timeline.Event{Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindError, Err: "boom"},
+		},
+		{
+			name:   "cancelled, step returned the context error",
+			cancel: errClientGone,
+			err:    context.Canceled,
+			want: timeline.Event{Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindCancelled,
+				Err: "context canceled", Cause: "client went away"},
+		},
+		{
+			name:   "cancelled, step returned the server's own error",
+			cancel: errClientGone,
+			err:    errPgCancelled,
+			want: timeline.Event{Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindCancelled,
+				Err: "context canceled", Cause: "client went away", Message: errPgCancelled.Error()},
+		},
+		{
+			name:   "cancelled without a cause",
+			cancel: context.Canceled,
+			err:    context.Canceled,
+			want: timeline.Event{Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindCancelled,
+				Err: "context canceled"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hub := timeline.NewHub(1)
+			run := hub.StartRun("run-1")
+			ctx, cancel := context.WithCancelCause(timeline.WithRunID(t.Context(), "run-1"))
+			defer cancel(nil)
+			if tc.cancel != nil {
+				cancel(tc.cancel)
+			}
+
+			hub.EmitOutcome(ctx, timeline.LayerDB, "orders", tc.err)
+
+			got, _ := run.Since(0)
+			if len(got) != 1 {
+				t.Fatalf("EmitOutcome recorded %d events, want 1", len(got))
+			}
+			want := tc.want
+			want.RunID, want.Elapsed = "run-1", got[0].Elapsed
+			if got[0] != want {
+				t.Errorf("EmitOutcome(%v) recorded %+v, want %+v", tc.err, got[0], want)
+			}
+		})
+	}
 }
 
 func TestEmitWithoutARunIsIgnored(t *testing.T) {

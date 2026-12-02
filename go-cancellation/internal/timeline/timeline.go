@@ -5,6 +5,7 @@ package timeline
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -108,6 +109,31 @@ func (h *Hub) Emit(ctx context.Context, e Event) {
 	}
 	e.RunID = id
 	r.add(e)
+}
+
+// EmitOutcome records how a step ended. A step that returns an error after its context was cancelled is
+// recorded as cancelled, with ctx.Err() and context.Cause(ctx), even when the error came from somewhere
+// else (Postgres reports its own "canceling statement" error, for example). That other error is kept in
+// Message, so the audience can see exactly what each layer reported.
+func (h *Hub) EmitOutcome(ctx context.Context, layer Layer, step string, err error) {
+	e := Event{Layer: layer, Step: step}
+	switch {
+	case err == nil:
+		e.Kind = KindDone
+	case ctx.Err() != nil:
+		e.Kind = KindCancelled
+		e.Err = ctx.Err().Error()
+		if cause := context.Cause(ctx); cause != nil && cause != ctx.Err() {
+			e.Cause = cause.Error()
+		}
+		if !errors.Is(err, ctx.Err()) {
+			e.Message = err.Error()
+		}
+	default:
+		e.Kind = KindError
+		e.Err = err.Error()
+	}
+	h.Emit(ctx, e)
 }
 
 // Run is the timeline of a single run.
