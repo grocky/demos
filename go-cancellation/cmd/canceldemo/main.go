@@ -3,6 +3,7 @@
 //	canceldemo serve       run the server and UI
 //	canceldemo scenarios   list the scenarios
 //	canceldemo run         run a scenario from the terminal; Ctrl-C cancels it
+//	canceldemo watch-db    show the demo's queries running on Postgres, live
 package main
 
 import (
@@ -16,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,6 +39,7 @@ commands:
   serve       run the server and UI
   scenarios   list the scenarios
   run         run a scenario from the terminal; Ctrl-C cancels it
+  watch-db    show the demo's queries running on Postgres, live
 
 Run "canceldemo <command> -h" for a command's flags.
 `
@@ -65,6 +68,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return listScenarios(ctx, rest, stdout, stderr)
 	case "run":
 		return runScenario(ctx, rest, stdout, stderr)
+	case "watch-db":
+		return watchDB(ctx, rest, stdout, stderr)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil
@@ -141,16 +146,25 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	name := fs.String("scenario", "happy-path", "scenario to run (see `canceldemo scenarios`)")
 	customer := fs.Int64("customer", 1, "customer ID to report on")
 	knobs := fs.String("knobs", "", `knob overrides as JSON, e.g. '{"delays": {"load-customer": "5s"}}'`)
-	cancelAfter := fs.Duration("cancel-after", 0, "cancel the run from the client after this long (0 = never)")
+	cancelAfter := fs.Duration("cancel-after", 0, "cancel the run from the client after this long\n(default: the scenario's clientCancelAfter; 0 = never)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	c := client.New(*server, &http.Client{})
+
+	if !flagSet(fs, "cancel-after") {
+		after, err := scenarioCancelAfter(ctx, c, *name, *knobs)
+		if err != nil {
+			return err
+		}
+		*cancelAfter = after
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if *cancelAfter > 0 {
 		t := time.AfterFunc(*cancelAfter, func() {
-			cancel(fmt.Errorf("client gave up after --cancel-after=%s", *cancelAfter))
+			cancel(fmt.Errorf("client gave up after %s", *cancelAfter))
 		})
 		defer t.Stop()
 	}
@@ -161,10 +175,12 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 
 	began := time.Now()
+	seen := 0
 	fmt.Fprintf(stdout, "%8s  %-6s  %-15s  %-9s  %s\n", "elapsed", "layer", "step", "what", "detail")
-	runID, err := client.New(*server, &http.Client{}).Run(ctx, start, func(l web.RunLine) {
+	runID, err := c.Run(ctx, start, func(l web.RunLine) {
 		switch {
 		case l.Type == "event":
+			seen++
 			fmt.Fprintln(stdout, client.FormatEvent(*l.Event))
 		case l.Error != "":
 			cause := ""
@@ -173,20 +189,111 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			}
 			fmt.Fprintf(stdout, "\nrun failed: %s%s\n", l.Error, cause)
 		default:
-			fmt.Fprintf(stdout, "\nreport for %s\n", l.Report.Customer.Name)
+			r := l.Report
+			fmt.Fprintf(stdout, "\nreport for %s: %d orders, %d payments, %d recommendations\n",
+				r.Customer.Name, len(r.Orders), len(r.Payments), len(r.Recommendations))
 		}
 	})
+	if ctx.Err() == nil {
+		return err
+	}
 
-	if ctx.Err() != nil {
-		// Cancelling is the point of the demo, not a failure of the command.
-		fmt.Fprintln(stdout, client.FormatEvent(timeline.Event{
-			Elapsed: time.Since(began), Layer: timeline.LayerClient, Kind: timeline.KindCancelled,
-			Err: ctx.Err().Error(), Cause: context.Cause(ctx).Error(), Message: "hung up on the server",
-		}))
-		fmt.Fprintf(stdout, "\nrun %s cancelled by the client\n", runID)
+	// Cancelling is the point of the demo, not a failure of the command.
+	fmt.Fprintln(stdout, client.FormatEvent(timeline.Event{
+		Elapsed: time.Since(began), Layer: timeline.LayerClient, Kind: timeline.KindCancelled,
+		Err: ctx.Err().Error(), Cause: context.Cause(ctx).Error(), Message: "hung up on the server",
+	}))
+	if runID == "" {
 		return nil
 	}
-	return err
+
+	// The server kept recording after we hung up. Fetching that is new work that must not inherit the
+	// cancellation we just caused, so it gets a detached context with its own time limit.
+	afterCtx, cancelAfterCtx := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancelAfterCtx()
+	after, err := c.WaitForFinish(afterCtx, runID, seen, 200*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "\nafter the client hung up (from GET /api/runs/%s/events):\n", runID)
+	for _, e := range after {
+		fmt.Fprintln(stdout, client.FormatEvent(e))
+	}
+	return nil
+}
+
+// scenarioCancelAfter returns when the named scenario, with knob overrides applied, says the client should
+// cancel.
+func scenarioCancelAfter(ctx context.Context, c *client.Client, name, overrides string) (time.Duration, error) {
+	scenarios, err := c.Scenarios(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, s := range scenarios {
+		if s.Name != name {
+			continue
+		}
+		k, err := s.Knobs.WithOverrides(json.RawMessage(overrides))
+		if err != nil {
+			return 0, err
+		}
+		return k.ClientCancelAfter.Std(), nil
+	}
+	return 0, fmt.Errorf("unknown scenario %q (see `canceldemo scenarios`)", name)
+}
+
+func watchDB(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("watch-db", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server := fs.String("server", defaultServer, "demo server URL")
+	every := fs.Duration("every", 250*time.Millisecond, "how often to poll")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c := client.New(*server, &http.Client{})
+	fmt.Fprintln(stdout, "queries running on Postgres (Ctrl-C to stop)")
+
+	ticker := time.NewTicker(*every)
+	defer ticker.Stop()
+	last := ""
+	for {
+		queries, err := c.Activity(ctx)
+		if err != nil && ctx.Err() == nil {
+			return err
+		}
+		line := "  (none)"
+		if len(queries) > 0 {
+			var b strings.Builder
+			for _, q := range queries {
+				fmt.Fprintf(&b, "  [pid %d, %.1fs] %s", q.PID, q.Running.Seconds(), oneLine(q.Query, 60))
+			}
+			line = b.String()
+		}
+		// Only print when the set of queries changes or they are still running, to keep the screen readable.
+		if line != last || len(queries) > 0 {
+			fmt.Fprintf(stdout, "%s %s\n", time.Now().Format("15:04:05.000"), line)
+			last = line
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+func oneLine(s string, limit int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > limit {
+		return s[:limit] + "…"
+	}
+	return s
+}
+
+func flagSet(fs *flag.FlagSet, name string) bool {
+	set := false
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }
 
 func envOr(key, fallback string) string {

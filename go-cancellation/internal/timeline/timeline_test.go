@@ -74,6 +74,13 @@ func TestEmitOutcomeClassifiesHowAStepEnded(t *testing.T) {
 				Err: "context canceled", Cause: "client went away", Message: errPgCancelled.Error()},
 		},
 		{
+			name:   "cancelled, step wrapped the server's error with the context error",
+			cancel: errClientGone,
+			err:    fmt.Errorf("%w: %w", context.Canceled, errPgCancelled),
+			want: timeline.Event{Layer: timeline.LayerDB, Step: "orders", Kind: timeline.KindCancelled,
+				Err: "context canceled", Cause: "client went away", Message: "context canceled: " + errPgCancelled.Error()},
+		},
+		{
 			name:   "cancelled without a cause",
 			cancel: context.Canceled,
 			err:    context.Canceled,
@@ -124,25 +131,43 @@ func TestEmitWithoutARunIsIgnored(t *testing.T) {
 	}
 }
 
-func TestEventsAfterTheRunEndedAreOrphaned(t *testing.T) {
+func TestWorkAfterTheRunEndedIsOrphaned(t *testing.T) {
 	t.Parallel()
-	hub := timeline.NewHub(10)
-	run := hub.StartRun("run-1")
-	ctx := timeline.WithRunID(t.Context(), "run-1")
-
-	hub.Emit(ctx, timeline.Event{Kind: timeline.KindStart})
-	run.End()
-	hub.Emit(ctx, timeline.Event{Kind: timeline.KindDone})
-
-	got, _ := run.Since(0)
-	if len(got) != 2 {
-		t.Fatalf("Since(0) returned %d events, want 2", len(got))
+	tests := []struct {
+		kind         timeline.Kind
+		wantOrphaned bool
+	}{
+		// Work that went ahead although nobody was waiting for it any more.
+		{kind: timeline.KindStart, wantOrphaned: true},
+		{kind: timeline.KindDone, wantOrphaned: true},
+		{kind: timeline.KindError, wantOrphaned: true},
+		{kind: timeline.KindInfo, wantOrphaned: true},
+		// The cancellation landing, and the run stopping: exactly what should happen after the caller leaves.
+		{kind: timeline.KindCancelled, wantOrphaned: false},
+		{kind: timeline.KindFinished, wantOrphaned: false},
 	}
-	if got[0].Orphaned {
-		t.Errorf("event before End() is orphaned, want not orphaned")
-	}
-	if !got[1].Orphaned {
-		t.Errorf("event after End() is not orphaned, want orphaned")
+	for _, tc := range tests {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			t.Parallel()
+			hub := timeline.NewHub(10)
+			run := hub.StartRun("run-1")
+			ctx := timeline.WithRunID(t.Context(), "run-1")
+
+			hub.Emit(ctx, timeline.Event{Kind: tc.kind})
+			run.End()
+			hub.Emit(ctx, timeline.Event{Kind: tc.kind})
+
+			got, _ := run.Since(0)
+			if len(got) != 2 {
+				t.Fatalf("Since(0) returned %d events, want 2", len(got))
+			}
+			if got[0].Orphaned {
+				t.Errorf("%s event before End() is orphaned, want not orphaned", tc.kind)
+			}
+			if got[1].Orphaned != tc.wantOrphaned {
+				t.Errorf("%s event after End(): orphaned = %v, want %v", tc.kind, got[1].Orphaned, tc.wantOrphaned)
+			}
+		})
 	}
 }
 

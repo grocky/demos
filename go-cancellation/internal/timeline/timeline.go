@@ -5,7 +5,6 @@ package timeline
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 )
@@ -43,8 +42,8 @@ type Event struct {
 	Message string        `json:"message,omitempty"`
 	Err     string        `json:"err,omitempty"`   // ctx.Err() or the step's error
 	Cause   string        `json:"cause,omitempty"` // context.Cause(ctx), when it differs from Err
-	// Orphaned marks work that happened after the run had already ended for its caller: nobody was
-	// waiting for it any more.
+	// Orphaned marks work that went ahead after the run had already ended for its caller: nobody was
+	// waiting for it any more. Cancellations landing late are not orphaned work.
 	Orphaned bool `json:"orphaned,omitempty"`
 }
 
@@ -128,7 +127,7 @@ func (h *Hub) EmitOutcome(ctx context.Context, layer Layer, step string, err err
 		if cause := context.Cause(ctx); cause != nil && cause != ctx.Err() {
 			e.Cause = cause.Error()
 		}
-		if !errors.Is(err, ctx.Err()) {
+		if err.Error() != ctx.Err().Error() {
 			e.Message = err.Error()
 		}
 	default:
@@ -148,7 +147,7 @@ type Run struct {
 	changed chan struct{} // closed and replaced whenever events change
 }
 
-// End marks the moment the run ended for its caller. Events recorded afterwards are flagged Orphaned.
+// End marks the moment the run ended for its caller. Work recorded afterwards is flagged Orphaned.
 func (r *Run) End() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -171,7 +170,9 @@ func (r *Run) add(e Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e.Elapsed = time.Since(r.start)
-	e.Orphaned = r.ended
+	// Cancelling and finishing are how a run should respond once its caller has gone; anything else is
+	// work carrying on for nobody.
+	e.Orphaned = r.ended && e.Kind != KindCancelled && e.Kind != KindFinished
 	r.events = append(r.events, e)
 	close(r.changed)
 	r.changed = make(chan struct{})
