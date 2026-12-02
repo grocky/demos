@@ -182,6 +182,12 @@ type Expectation struct {
 	// CleanedUp says whether the cleanup registered with context.AfterFunc runs. It runs exactly once when
 	// the run is cancelled, and never otherwise.
 	CleanedUp bool `json:"cleanedUp,omitempty"`
+	// Orphaned says the run leaves orphaned work: work that carried on after its caller had gone. Only the
+	// scenarios that show a mistake expect it.
+	Orphaned bool `json:"orphaned,omitempty"`
+	// OutliveClient lists the steps whose queries are still running on Postgres shortly after the client
+	// hung up. The audit, which outlives the client on purpose, is not counted.
+	OutliveClient []Step `json:"outliveClient,omitempty"`
 }
 
 // Scenario is a named preset of knobs that demonstrates one kind of cancellation.
@@ -324,6 +330,55 @@ func Catalog() []Scenario {
 				Cancelled: fanOutSteps,
 				Cause:     "server shutting down",
 				CleanedUp: true,
+			},
+		},
+		{
+			Name: "dropped-context",
+			Description: "The mistake: the app hands the store context.Background() instead of ctx. The client " +
+				"gives up at 1s, but nothing can reach the orders query: it runs its full 5s on Postgres, " +
+				"holding a connection, and the app then saves a report nobody will read. The timeline flags " +
+				"that work as orphaned. Compare client-abort.",
+			Knobs: Knobs{
+				Propagation: map[Boundary]Mode{BoundaryAppStore: ModeDrop},
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(5 * time.Second),
+					StepPayments:        Duration(300 * time.Millisecond),
+					StepRecommendations: Duration(400 * time.Millisecond),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:       OutcomeClientCancelled,
+				Done:          allSteps,
+				Saved:         true,
+				CleanedUp:     true,
+				Orphaned:      true,
+				OutliveClient: []Step{StepOrders},
+			},
+		},
+		{
+			Name: "non-context-api",
+			Description: "The same outcome as dropped-context, from code that looks right: every call passes ctx, " +
+				"but the store calls db.Query, not db.QueryContext, so the driver never sees it. A one-word " +
+				"difference that compiles and passes go vet; the noctx and contextcheck linters catch it.",
+			Knobs: Knobs{
+				Propagation: map[Boundary]Mode{BoundaryStoreDriver: ModeNoCtxAPI},
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(5 * time.Second),
+					StepPayments:        Duration(300 * time.Millisecond),
+					StepRecommendations: Duration(400 * time.Millisecond),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:       OutcomeClientCancelled,
+				Done:          allSteps,
+				Saved:         true,
+				CleanedUp:     true,
+				Orphaned:      true,
+				OutliveClient: []Step{StepOrders},
 			},
 		},
 		{

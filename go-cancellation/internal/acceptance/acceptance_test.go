@@ -62,6 +62,9 @@ func TestScenarios(t *testing.T) {
 			if runID == "" {
 				t.Fatalf("Run(%s) did not start: %v", sc.Name, err)
 			}
+			if hungUp {
+				checkOutliveClient(t, sc.Expect, st)
+			}
 
 			if sc.Knobs.ShutdownServerAfter > 0 {
 				if err := <-shutdownErr; err != nil {
@@ -73,7 +76,7 @@ func TestScenarios(t *testing.T) {
 
 			checkOutcome(t, sc.Expect, result, hungUp)
 			checkSteps(t, sc.Expect, events)
-			checkNoOrphanedWork(t, events)
+			checkOrphanedWork(t, sc.Expect, events)
 			checkNothingLeftRunning(t, st)
 			checkSaved(t, sc.Expect, st, runID)
 			checkAudited(t, st, runID, events, hungUp)
@@ -214,12 +217,47 @@ func checkSteps(t *testing.T, want scenario.Expectation, events []timeline.Event
 	}
 }
 
-func checkNoOrphanedWork(t *testing.T, events []timeline.Event) {
+// checkOrphanedWork confirms the run left orphaned work if, and only if, its scenario shows a mistake that
+// should.
+func checkOrphanedWork(t *testing.T, want scenario.Expectation, events []timeline.Event) {
 	t.Helper()
+	var orphaned []timeline.Event
 	for _, e := range events {
 		if e.Orphaned {
+			orphaned = append(orphaned, e)
+		}
+	}
+	if want.Orphaned && len(orphaned) == 0 {
+		t.Errorf("no orphaned work, want some: the scenario's mistake should leave work running for nobody")
+	}
+	if !want.Orphaned {
+		for _, e := range orphaned {
 			t.Errorf("orphaned work: %+v", e)
 		}
+	}
+}
+
+// outliveClientAfter is how long after the client hangs up the suite looks for queries still running. A
+// cancelled query is gone well within it: Postgres acts on a cancel request in about 100ms.
+const outliveClientAfter = 300 * time.Millisecond
+
+// checkOutliveClient looks at Postgres shortly after the client hung up and compares the steps whose
+// queries are still running with the expectation.
+func checkOutliveClient(t *testing.T, want scenario.Expectation, st *store.Store) {
+	t.Helper()
+	time.Sleep(outliveClientAfter)
+	active, err := st.Activity(t.Context())
+	if err != nil {
+		t.Fatalf("Activity() error = %v", err)
+	}
+	var steps []scenario.Step
+	for _, q := range active {
+		if q.Step != string(scenario.StepAudit) {
+			steps = append(steps, scenario.Step(q.Step))
+		}
+	}
+	if !sameSteps(steps, want.OutliveClient) {
+		t.Errorf("queries still running %v after the client hung up: %v, want %v", outliveClientAfter, steps, want.OutliveClient)
 	}
 }
 
