@@ -29,6 +29,8 @@ const (
 	KindCancelled Kind = "cancelled"
 	KindError     Kind = "error"
 	KindInfo      Kind = "info"
+	// KindFinished is always a run's last event: all of its work has stopped.
+	KindFinished Kind = "finished"
 )
 
 // Event is one observation by one layer during a run.

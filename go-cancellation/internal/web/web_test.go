@@ -201,13 +201,16 @@ func TestClientDisconnectCancelsTheRun(t *testing.T) {
 	}
 	waitFor(t, func() bool {
 		events, _ := run.Since(0)
-		for _, e := range events {
-			if e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindCancelled {
-				return true
-			}
-		}
-		return false
-	}, "an http-layer cancelled event")
+		return len(events) > 0 && isFinished(events[len(events)-1])
+	}, "the run to finish")
+	events, _ := run.Since(0)
+	var sawCancel bool
+	for _, e := range events {
+		sawCancel = sawCancel || (e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindCancelled)
+	}
+	if !sawCancel {
+		t.Errorf("events = %+v, want an http-layer cancelled event", events)
+	}
 }
 
 func decodeLine(t *testing.T, b []byte) web.RunLine {
@@ -249,8 +252,8 @@ func TestRunEventsReturnsTheWholeTimeline(t *testing.T) {
 		wantStatus int
 		wantEvents int
 	}{
-		// http start, app start, http done
-		{name: "known run", id: runID, wantStatus: http.StatusOK, wantEvents: 3},
+		// http start, app start, http done, http finished
+		{name: "known run", id: runID, wantStatus: http.StatusOK, wantEvents: 4},
 		{name: "unknown run", id: "no-such-run", wantStatus: http.StatusNotFound},
 	}
 	for _, tc := range tests {
@@ -270,8 +273,8 @@ func TestRunEventsReturnsTheWholeTimeline(t *testing.T) {
 			if err := json.NewDecoder(resp.Body).Decode(&events); err != nil {
 				t.Fatalf("decoding events: %v", err)
 			}
-			if len(events) != tc.wantEvents {
-				t.Errorf("GET /api/runs/%s/events returned %d events, want %d: %+v", tc.id, len(events), tc.wantEvents, events)
+			if len(events) != tc.wantEvents || !isFinished(events[len(events)-1]) {
+				t.Errorf("GET /api/runs/%s/events returned %+v, want %d events ending with the http layer's finished event", tc.id, events, tc.wantEvents)
 			}
 		})
 	}
@@ -314,4 +317,8 @@ func TestDBActivity(t *testing.T) {
 			}
 		})
 	}
+}
+
+func isFinished(e timeline.Event) bool {
+	return e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindFinished
 }

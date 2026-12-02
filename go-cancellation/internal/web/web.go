@@ -163,6 +163,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		case out := <-done:
 			s.hub.EmitOutcome(ctx, timeline.LayerHTTP, "", out.err)
 			run.End()
+			s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindFinished})
 			stream.writeNewEvents()
 			stream.writeResult(ctx, out.report, out.err)
 			return
@@ -172,6 +173,8 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 			run.End()
 			// The run's goroutine belongs to this handler: wait for it, however long it takes to notice.
 			<-done
+			s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindFinished,
+				Message: "all work stopped after the client left"})
 			return
 		}
 	}
