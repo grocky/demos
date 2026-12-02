@@ -203,7 +203,7 @@ type Scenario struct {
 | `deadline-propagated` | 4, 2 | same, `PropagateDeadline=true` | Server ctx has a deadline from the header; cancellation cause is the propagated deadline; the server stops at the same time as the client, even if a proxy kept the connection open. |
 | `fan-out-fail-fast` | 5, 6 | payments query raises an error at 1s, others delay 10s | Orders and recommendations cancelled; cause is the payments error. |
 | `rollback-on-cancel` | 7 | save-report delay 5s, slept on the server between the header insert and the line inserts; client cancels at 1.5s, about 0.9s into the save | Transaction rolled back; the run's report has zero rows (`reports` and `report_lines` are keyed by run ID, so the acceptance suite counts them). The success scenarios expect their rows saved. |
-| `detached-audit` | 8 | client cancels during step 2 | Audit row exists for a cancelled run, written after the request ended. |
+| `detached-audit` | 8, 9 | 10s fan-out delays, audit delay 1s, `AuditTimeout=3s`; client cancels at 1.5s | `AfterFunc` cleanup runs at the moment of cancel, before the queries notice. The audit starts after the queries are cancelled and finishes a second after the client left; the audit row records the run as cancelled. The server waits for it before `finished`. Every scenario is audited exactly once, so the acceptance suite checks this for all of them. |
 | `graceful-shutdown` | 10 | long delays; presenter shuts the server down mid-run | Phase 1 "draining" (new runs refused, in-flight continue); phase 2 cancel with `ErrServerShutdown`. |
 
 The anti-pattern scenarios for type 11 have their own catalog in section 6.
@@ -303,7 +303,11 @@ sequenceDiagram
 - Each run records when it **ended for the caller** (handler returned or client disconnected). Any later
   event that is work carrying on (`start`, `done`, `error`, `info`) is flagged `Orphaned: true`. Late
   `cancelled` and `finished` events are not: they are the cancellation landing, which is exactly what should
-  happen after the caller leaves. With correct propagation a cancelled run has no orphaned events at all. The UI shades orphaned events in its own colour,
+  happen after the caller leaves. Nor is **detached** work: the audit and the `AfterFunc` cleanup run under a
+  context marked with `timeline.WithDetached`, a request-scoped value that survives `WithoutCancel`. Their
+  events are flagged `Detached` instead, because they outlive the caller on purpose, are bounded by their own
+  timeout, and are waited for by their owner. With correct propagation a cancelled run has no orphaned events
+  at all. The UI shades orphaned and detached events in different colours,
   and the run summary reads, for example, *"orphaned work: 7.0s across 1 query; 1 goroutine still running."*
 - `GET /api/runtime` reports goroutine count, busy scorers, and `sql.DBStats` for each pool (`OpenConnections`,
   `InUse`, `WaitCount`, `WaitDuration`). The UI shows them as live gauges.
@@ -334,6 +338,7 @@ type Event struct {
     Err     string        // ctx.Err() or the step error
     Cause   string        // context.Cause(ctx), when different from Err
     Orphaned bool         // emitted after the run ended for the caller (section 6)
+    Detached bool         // work cut off from cancellation on purpose (audit, AfterFunc cleanup)
 }
 ```
 
@@ -487,7 +492,7 @@ type Store interface {
     Payments(ctx context.Context, id int64, q Query) ([]Payment, error)
     Recommendations(ctx context.Context, id int64, q Query) ([]Product, error)
     SaveReport(ctx context.Context, runID string, r Report, q Query) error
-    WriteAudit(ctx context.Context, e AuditEntry) error
+    WriteAudit(ctx context.Context, e AuditEntry, q Query) error
 }
 ```
 
