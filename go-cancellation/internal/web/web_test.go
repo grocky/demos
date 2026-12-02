@@ -1,0 +1,217 @@
+package web_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/grocky/demos/go-cancellation/internal/report"
+	"github.com/grocky/demos/go-cancellation/internal/timeline"
+	"github.com/grocky/demos/go-cancellation/internal/web"
+)
+
+// fakeGenerator stands in for the report service. It emits one app event, then waits for release (if set) or
+// for its context to end, and reports the context error it saw on gotErr.
+type fakeGenerator struct {
+	hub     *timeline.Hub
+	release chan struct{} // nil = return immediately after emitting
+	gotReq  chan report.Request
+	gotErr  chan error
+}
+
+func (f *fakeGenerator) Generate(ctx context.Context, req report.Request) (report.Report, error) {
+	f.gotReq <- req
+	f.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerApp, Step: "load-customer", Kind: timeline.KindStart})
+	if f.release != nil {
+		select {
+		case <-f.release:
+		case <-ctx.Done():
+			f.gotErr <- ctx.Err()
+			return report.Report{}, ctx.Err()
+		}
+	}
+	f.gotErr <- nil
+	return report.Report{Customer: report.Customer{ID: req.CustomerID, Name: "Ada Lovelace"}}, nil
+}
+
+func newTestServer(t *testing.T, release chan struct{}) (*httptest.Server, *fakeGenerator, *timeline.Hub) {
+	t.Helper()
+	hub := timeline.NewHub(10)
+	gen := &fakeGenerator{hub: hub, release: release, gotReq: make(chan report.Request, 1), gotErr: make(chan error, 1)}
+	srv := httptest.NewServer(web.NewServer(gen, hub, slog.New(slog.DiscardHandler)).Handler())
+	t.Cleanup(srv.Close)
+	return srv, gen, hub
+}
+
+func TestScenariosListsTheCatalog(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := newTestServer(t, nil)
+
+	resp, err := srv.Client().Get(srv.URL + "/api/scenarios")
+	if err != nil {
+		t.Fatalf("GET /api/scenarios error = %v", err)
+	}
+	defer resp.Body.Close()
+	var got []struct{ Name string }
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decoding /api/scenarios: %v", err)
+	}
+	if len(got) == 0 || got[0].Name != "happy-path" {
+		t.Errorf("GET /api/scenarios = %+v, want the catalog starting with happy-path", got)
+	}
+}
+
+func TestIndexServesTheUI(t *testing.T) {
+	t.Parallel()
+	srv, _, _ := newTestServer(t, nil)
+
+	resp, err := srv.Client().Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / error = %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "<title>") {
+		t.Errorf("GET / = %d %q, want 200 with an HTML page", resp.StatusCode, body)
+	}
+}
+
+func TestStartRunRejectsBadRequests(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "not json", body: `{`},
+		{name: "unknown scenario", body: `{"scenario": "no-such-scenario"}`},
+		{name: "unknown knob", body: `{"scenario": "happy-path", "knobs": {"requestTimout": "2s"}}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv, _, _ := newTestServer(t, nil)
+			resp, err := srv.Client().Post(srv.URL+"/api/runs", "application/json", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("POST /api/runs error = %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Errorf("POST /api/runs %s = %d, want %d", tc.body, resp.StatusCode, http.StatusBadRequest)
+			}
+		})
+	}
+}
+
+func TestStartRunStreamsEventsThenTheResult(t *testing.T) {
+	t.Parallel()
+	release := make(chan struct{})
+	srv, gen, _ := newTestServer(t, release)
+
+	resp, err := srv.Client().Post(srv.URL+"/api/runs", "application/json",
+		strings.NewReader(`{"scenario": "happy-path", "customerId": 1, "knobs": {"requestTimeout": "3s"}}`))
+	if err != nil {
+		t.Fatalf("POST /api/runs error = %v", err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Errorf("Content-Type = %q, want application/x-ndjson", ct)
+	}
+	if resp.Header.Get("X-Run-Id") == "" {
+		t.Errorf("X-Run-Id header is empty, want the run ID")
+	}
+
+	req := <-gen.gotReq
+	if req.CustomerID != 1 || req.Knobs.RequestTimeout.Std() != 3*time.Second {
+		t.Errorf("generator got %+v, want customer 1 with the requestTimeout override applied", req)
+	}
+
+	lines := bufio.NewScanner(resp.Body)
+	// The app's start event must arrive while the run is still in progress: events are streamed live.
+	sawAppStart := false
+	for !sawAppStart && lines.Scan() {
+		l := decodeLine(t, lines.Bytes())
+		sawAppStart = l.Type == "event" && l.Event.Layer == timeline.LayerApp && l.Event.Kind == timeline.KindStart
+	}
+	if !sawAppStart {
+		t.Fatalf("stream ended before the app's start event (scan error %v)", lines.Err())
+	}
+	close(release)
+
+	var last web.RunLine
+	for lines.Scan() {
+		last = decodeLine(t, lines.Bytes())
+	}
+	if last.Type != "result" || last.Error != "" || last.Report == nil || last.Report.Customer.Name != "Ada Lovelace" {
+		t.Errorf("last line = %+v, want a successful result with the report", last)
+	}
+}
+
+func TestClientDisconnectCancelsTheRun(t *testing.T) {
+	t.Parallel()
+	srv, gen, hub := newTestServer(t, make(chan struct{})) // never released
+
+	ctx, cancel := context.WithCancel(t.Context())
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/runs",
+		bytes.NewReader([]byte(`{"scenario": "happy-path"}`)))
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/runs error = %v", err)
+	}
+	runID := resp.Header.Get("X-Run-Id")
+	<-gen.gotReq
+	cancel() // the client gives up and closes the connection
+	resp.Body.Close()
+
+	select {
+	case err := <-gen.gotErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("generator's context ended with %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("generator's context was not cancelled within 2s of the client disconnecting")
+	}
+
+	run, ok := hub.Run(runID)
+	if !ok {
+		t.Fatalf("run %q not found in the hub", runID)
+	}
+	waitFor(t, func() bool {
+		events, _ := run.Since(0)
+		for _, e := range events {
+			if e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindCancelled {
+				return true
+			}
+		}
+		return false
+	}, "an http-layer cancelled event")
+}
+
+func decodeLine(t *testing.T, b []byte) web.RunLine {
+	t.Helper()
+	var l web.RunLine
+	if err := json.Unmarshal(b, &l); err != nil {
+		t.Fatalf("decoding stream line %q: %v", b, err)
+	}
+	return l
+}
+
+func waitFor(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Errorf("timed out waiting for %s", what)
+}

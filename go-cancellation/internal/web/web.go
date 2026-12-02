@@ -1,0 +1,177 @@
+// Package web is the HTTP layer of the demo. It serves the UI and the API, and is where cancellation from
+// the outside world (a client hanging up) enters the server.
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	"embed"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+
+	"github.com/grocky/demos/go-cancellation/internal/report"
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
+	"github.com/grocky/demos/go-cancellation/internal/timeline"
+)
+
+//go:embed ui
+var uiFiles embed.FS
+
+// Generator is what the HTTP layer needs from the app layer.
+type Generator interface {
+	Generate(ctx context.Context, req report.Request) (report.Report, error)
+}
+
+// RunLine is one line of the newline-delimited JSON stream that POST /api/runs responds with: an event as it
+// happens, then a single final result.
+type RunLine struct {
+	Type   string          `json:"type"` // "event" or "result"
+	Event  *timeline.Event `json:"event,omitempty"`
+	Report *report.Report  `json:"report,omitempty"`
+	Error  string          `json:"error,omitempty"`
+	Cause  string          `json:"cause,omitempty"`
+}
+
+// StartRunRequest is the body of POST /api/runs.
+type StartRunRequest struct {
+	Scenario   string          `json:"scenario"`
+	CustomerID int64           `json:"customerId,omitempty"` // defaults to 1
+	Knobs      json.RawMessage `json:"knobs,omitempty"`      // overrides applied to the scenario's knobs
+}
+
+// Server serves the demo's UI and API.
+type Server struct {
+	gen    Generator
+	hub    *timeline.Hub
+	logger *slog.Logger
+}
+
+// NewServer returns a Server that runs reports with gen and records their timelines in hub.
+func NewServer(gen Generator, hub *timeline.Hub, logger *slog.Logger) *Server {
+	return &Server{gen: gen, hub: hub, logger: logger}
+}
+
+// Handler returns the server's routes.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, uiFiles, "ui/index.html")
+	})
+	mux.Handle("GET /ui/", http.FileServerFS(uiFiles))
+	mux.HandleFunc("GET /api/scenarios", s.listScenarios)
+	mux.HandleFunc("POST /api/runs", s.startRun)
+	return mux
+}
+
+func (s *Server) listScenarios(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(scenario.Catalog()); err != nil {
+		s.logger.Warn("writing scenarios", "err", err)
+	}
+}
+
+// startRun runs a scenario and streams its timeline back as it happens. Because the work and its events
+// share one request, a client that stops reading and hangs up cancels the request's context, and with it
+// the run.
+func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
+	var body StartRunRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sc, ok := scenario.Find(body.Scenario)
+	if !ok {
+		http.Error(w, "unknown scenario "+body.Scenario, http.StatusBadRequest)
+		return
+	}
+	knobs, err := sc.Knobs.WithOverrides(body.Knobs)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if body.CustomerID == 0 {
+		body.CustomerID = 1
+	}
+
+	runID := rand.Text()
+	run := s.hub.StartRun(runID)
+	ctx := timeline.WithRunID(r.Context(), runID)
+	s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindStart, Message: "scenario " + sc.Name})
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("X-Run-Id", runID)
+	w.WriteHeader(http.StatusOK)
+	stream := &lineWriter{enc: json.NewEncoder(w), rc: http.NewResponseController(w), run: run}
+	stream.flush()
+
+	type outcome struct {
+		report report.Report
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		rep, err := s.gen.Generate(ctx, report.Request{CustomerID: body.CustomerID, Knobs: knobs})
+		done <- outcome{rep, err}
+	}()
+
+	for {
+		changed := stream.writeNewEvents()
+		select {
+		case <-changed:
+		case out := <-done:
+			s.hub.EmitOutcome(ctx, timeline.LayerHTTP, "", out.err)
+			run.End()
+			stream.writeNewEvents()
+			stream.writeResult(ctx, out.report, out.err)
+			return
+		case <-r.Context().Done():
+			s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindCancelled,
+				Err: ctx.Err().Error(), Message: "client closed the connection"})
+			run.End()
+			// The run's goroutine belongs to this handler: wait for it, however long it takes to notice.
+			<-done
+			return
+		}
+	}
+}
+
+// lineWriter writes a run's stream, remembering how many of its events have been sent.
+type lineWriter struct {
+	enc  *json.Encoder
+	rc   *http.ResponseController
+	run  *timeline.Run
+	sent int
+}
+
+// writeNewEvents sends the events recorded since the last call and returns a channel that is closed when
+// more arrive.
+func (l *lineWriter) writeNewEvents() <-chan struct{} {
+	events, changed := l.run.Since(l.sent)
+	for i := range events {
+		l.write(RunLine{Type: "event", Event: &events[i]})
+	}
+	l.sent += len(events)
+	l.flush()
+	return changed
+}
+
+func (l *lineWriter) writeResult(ctx context.Context, rep report.Report, err error) {
+	line := RunLine{Type: "result"}
+	if err == nil {
+		line.Report = &rep
+	} else {
+		line.Error = err.Error()
+		if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, ctx.Err()) {
+			line.Cause = cause.Error()
+		}
+	}
+	l.write(line)
+	l.flush()
+}
+
+// write ignores errors: they only mean the client has gone, which the handler learns from its context.
+func (l *lineWriter) write(line RunLine) { _ = l.enc.Encode(line) }
+
+func (l *lineWriter) flush() { _ = l.rc.Flush() }

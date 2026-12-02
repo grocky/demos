@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Go context cancellation demo</title>
+  <link rel="stylesheet" href="/ui/style.css">
+</head>
+<body>
+  <header>
+    <h1>Go context cancellation</h1>
+    <p class="subtitle">Start a scenario, cancel it, and watch which layer notices.</p>
+  </header>
+
+  <main>
+    <section class="controls" aria-label="Run controls">
+      <label for="scenario">Scenario</label>
+      <select id="scenario"></select>
+      <p id="description" class="description"></p>
+
+      <label for="knobs">Knob overrides (JSON)</label>
+      <textarea id="knobs" rows="3" spellcheck="false" placeholder='{"delays": {"load-customer": "5s"}}'></textarea>
+
+      <div class="buttons">
+        <button id="start" type="button">Start</button>
+        <button id="cancel" type="button" disabled>Cancel</button>
+      </div>
+    </section>
+
+    <section aria-label="Timeline">
+      <h2>Timeline <span id="run-id" class="run-id"></span></h2>
+      <table>
+        <thead>
+          <tr><th class="num">ms</th><th>Layer</th><th>Step</th><th>What</th><th>Detail</th></tr>
+        </thead>
+        <tbody id="events"></tbody>
+      </table>
+      <p id="result" class="result" role="status"></p>
+    </section>
+  </main>
+
+  <script src="/ui/app.js"></script>
+</body>
+</html>
