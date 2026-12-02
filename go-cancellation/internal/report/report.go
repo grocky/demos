@@ -66,6 +66,9 @@ type Query struct {
 	Delay time.Duration
 	// Fail makes the query raise an error on the database server once the delay is over.
 	Fail bool
+	// WithoutContext makes the store call database/sql's non-context methods (Query instead of
+	// QueryContext): the mistake the non-context-api scenario shows.
+	WithoutContext bool
 }
 
 // AuditEntry records how one run ended.
@@ -248,7 +251,11 @@ func runStep[T any](ctx context.Context, s *Service, step scenario.Step, knobs s
 	if knobs.ModeAt(scenario.BoundaryAppStore) == scenario.ModeDrop {
 		callCtx = dropContext(stepCtx)
 	}
-	v, err := call(callCtx, Query{Delay: knobs.Delays[step].Std(), Fail: knobs.FailStep == step})
+	v, err := call(callCtx, Query{
+		Delay:          knobs.Delays[step].Std(),
+		Fail:           knobs.FailStep == step,
+		WithoutContext: knobs.ModeAt(scenario.BoundaryStoreDriver) == scenario.ModeNoCtxAPI,
+	})
 	s.hub.EmitOutcome(stepCtx, timeline.LayerApp, string(step), err)
 	// If the parent ran out first, the child reports the parent's cause, so this only matches the step's
 	// own deadline.

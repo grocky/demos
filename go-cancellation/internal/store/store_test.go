@@ -172,8 +172,8 @@ func TestActivityDescribesRunningQueries(t *testing.T) {
 		t.Fatalf("Activity() returned %d queries, want 1: %+v", len(active), active)
 	}
 	q := active[0]
-	if !strings.Contains(q.Query, "pg_sleep") || q.PID == 0 || q.Running < 200*time.Millisecond {
-		t.Errorf("Activity()[0] = %+v, want the sleeping query with a PID and a running time of at least 200ms", q)
+	if !strings.Contains(q.Query, "pg_sleep") || q.PID == 0 || q.Running < 200*time.Millisecond || q.Step != "load-customer" {
+		t.Errorf("Activity()[0] = %+v, want the sleeping load-customer query with a PID and a running time of at least 200ms", q)
 	}
 }
 
@@ -317,6 +317,58 @@ func TestWriteAudit(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("AuditEntries(%s) = %+v, want %+v", entry.RunID, got, want)
+			}
+		})
+	}
+}
+
+func TestNonContextAPIIgnoresCancellation(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-no-ctx-api")
+	rep := report.Report{Customer: report.Customer{ID: 1}, Orders: []report.Order{{ID: 101}}}
+	q := report.Query{Delay: 1500 * time.Millisecond, WithoutContext: true}
+
+	tests := []struct {
+		name string
+		step string
+		call func(ctx context.Context, runID string) error
+		rows int // report rows saved, for SaveReport
+	}{
+		{name: "query", step: "load-customer", call: func(ctx context.Context, _ string) error {
+			_, err := s.LoadCustomer(ctx, 1, q)
+			return err
+		}},
+		{name: "transaction", step: "save-report", rows: 2, call: func(ctx context.Context, runID string) error {
+			return s.SaveReport(ctx, runID, rep, q)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Not parallel: each looks for its own query in this store's pg_stat_activity.
+			runID := "no-ctx-" + rand.Text()
+			ctx, cancel := context.WithCancel(t.Context())
+			time.AfterFunc(200*time.Millisecond, cancel)
+
+			stillRunning := make(chan []store.ActiveQuery, 1)
+			time.AfterFunc(700*time.Millisecond, func() {
+				active, _ := s.Activity(t.Context())
+				stillRunning <- active
+			})
+
+			start := time.Now()
+			if err := tc.call(ctx, runID); err != nil {
+				t.Errorf("%s with WithoutContext, cancelled at 200ms: error = %v, want it to finish regardless", tc.name, err)
+			}
+			if took := time.Since(start); took < q.Delay {
+				t.Errorf("%s returned after %v, want it to run its full %v despite the cancel", tc.name, took, q.Delay)
+			}
+			if active := <-stillRunning; len(active) != 1 || active[0].Step != tc.step {
+				t.Errorf("Activity() 500ms after the cancel = %+v, want the %s query still running", active, tc.step)
+			}
+			if tc.rows > 0 {
+				if n, _ := s.ReportRows(t.Context(), runID); n != tc.rows {
+					t.Errorf("ReportRows() = %d, want %d: the cancelled save went through", n, tc.rows)
+				}
 			}
 		})
 	}

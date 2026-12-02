@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -75,11 +76,11 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) LoadCustomer(ctx context.Context, id int64, q report.Query) (c report.Customer, err error) {
 	defer s.observe(ctx, scenario.StepLoadCustomer)(&err)
 	if q.Fail {
-		return report.Customer{}, s.fail(ctx, s.db, scenario.StepLoadCustomer, q)
+		return report.Customer{}, s.fail(ctx, s.conn(q), scenario.StepLoadCustomer, q)
 	}
 
-	row := s.db.QueryRowContext(ctx,
-		`SELECT c.id, c.name FROM pg_sleep($2) CROSS JOIN customers c WHERE c.id = $1`,
+	row := s.conn(q).QueryRowContext(ctx,
+		tagged(scenario.StepLoadCustomer, `SELECT c.id, c.name FROM pg_sleep($2) CROSS JOIN customers c WHERE c.id = $1`),
 		id, q.Delay.Seconds())
 	if err := row.Scan(&c.ID, &c.Name); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -94,9 +95,9 @@ func (s *Store) LoadCustomer(ctx context.Context, id int64, q report.Query) (c r
 func (s *Store) Orders(ctx context.Context, customerID int64, q report.Query) (_ []report.Order, err error) {
 	defer s.observe(ctx, scenario.StepOrders)(&err)
 	if q.Fail {
-		return nil, s.fail(ctx, s.db, scenario.StepOrders, q)
+		return nil, s.fail(ctx, s.conn(q), scenario.StepOrders, q)
 	}
-	return queryAll(ctx, s.db,
+	return queryAll(ctx, s.conn(q), scenario.StepOrders,
 		`SELECT o.id, o.total_cents FROM pg_sleep($2) CROSS JOIN orders o WHERE o.customer_id = $1 ORDER BY o.id`,
 		[]any{customerID, q.Delay.Seconds()},
 		func(rows *sql.Rows, o *report.Order) error { return rows.Scan(&o.ID, &o.TotalCents) })
@@ -106,9 +107,9 @@ func (s *Store) Orders(ctx context.Context, customerID int64, q report.Query) (_
 func (s *Store) Payments(ctx context.Context, customerID int64, q report.Query) (_ []report.Payment, err error) {
 	defer s.observe(ctx, scenario.StepPayments)(&err)
 	if q.Fail {
-		return nil, s.fail(ctx, s.db, scenario.StepPayments, q)
+		return nil, s.fail(ctx, s.conn(q), scenario.StepPayments, q)
 	}
-	return queryAll(ctx, s.db,
+	return queryAll(ctx, s.conn(q), scenario.StepPayments,
 		`SELECT p.id, p.amount_cents, p.method FROM pg_sleep($2) CROSS JOIN payments p WHERE p.customer_id = $1 ORDER BY p.id`,
 		[]any{customerID, q.Delay.Seconds()},
 		func(rows *sql.Rows, p *report.Payment) error { return rows.Scan(&p.ID, &p.AmountCents, &p.Method) })
@@ -118,9 +119,9 @@ func (s *Store) Payments(ctx context.Context, customerID int64, q report.Query) 
 func (s *Store) Recommendations(ctx context.Context, customerID int64, q report.Query) (_ []report.Product, err error) {
 	defer s.observe(ctx, scenario.StepRecommendations)(&err)
 	if q.Fail {
-		return nil, s.fail(ctx, s.db, scenario.StepRecommendations, q)
+		return nil, s.fail(ctx, s.conn(q), scenario.StepRecommendations, q)
 	}
-	return queryAll(ctx, s.db,
+	return queryAll(ctx, s.conn(q), scenario.StepRecommendations,
 		`SELECT p.id, p.name FROM pg_sleep($2) CROSS JOIN recommendations r JOIN products p ON p.id = r.product_id
 		 WHERE r.customer_id = $1 ORDER BY p.id`,
 		[]any{customerID, q.Delay.Seconds()},
@@ -134,13 +135,11 @@ func (s *Store) Recommendations(ctx context.Context, customerID int64, q report.
 func (s *Store) SaveReport(ctx context.Context, runID string, r report.Report, q report.Query) (err error) {
 	defer s.observe(ctx, scenario.StepSaveReport)(&err)
 
-	// BeginTx ties the transaction to ctx: if ctx is cancelled before Commit, database/sql rolls it back
-	// on its own, and every later call on tx fails.
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, conn, err := s.begin(ctx, q)
 	if err != nil {
 		return withContextErr(ctx, err)
 	}
-	if err := s.writeReport(ctx, tx, runID, r, q); err != nil {
+	if err := s.writeReport(ctx, conn, runID, r, q); err != nil {
 		// After a cancellation database/sql has already rolled back and this returns ErrTxDone.
 		_ = tx.Rollback()
 		return fmt.Errorf("report transaction rolled back: %w", err)
@@ -151,9 +150,20 @@ func (s *Store) SaveReport(ctx context.Context, runID string, r report.Report, q
 	return nil
 }
 
-func (s *Store) writeReport(ctx context.Context, tx *sql.Tx, runID string, r report.Report, q report.Query) error {
+// begin starts the transaction SaveReport writes in.
+func (s *Store) begin(ctx context.Context, q report.Query) (*sql.Tx, sqlConn, error) {
+	if q.WithoutContext {
+		return beginWithoutContext(s.db)
+	}
+	// BeginTx ties the transaction to ctx: if ctx is cancelled before Commit, database/sql rolls it back
+	// on its own, and every later call on tx fails.
+	tx, err := s.db.BeginTx(ctx, nil)
+	return tx, tx, err
+}
+
+func (s *Store) writeReport(ctx context.Context, tx sqlConn, runID string, r report.Report, q report.Query) error {
 	var reportID int64
-	err := tx.QueryRowContext(ctx, `INSERT INTO reports (run_id, customer_id) VALUES ($1, $2) RETURNING id`,
+	err := tx.QueryRowContext(ctx, tagged(scenario.StepSaveReport, `INSERT INTO reports (run_id, customer_id) VALUES ($1, $2) RETURNING id`),
 		runID, r.Customer.ID).Scan(&reportID)
 	if err != nil {
 		return withContextErr(ctx, err)
@@ -164,7 +174,7 @@ func (s *Store) writeReport(ctx context.Context, tx *sql.Tx, runID string, r rep
 	if q.Fail {
 		return s.fail(ctx, tx, scenario.StepSaveReport, q)
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_sleep($1)`, q.Delay.Seconds()); err != nil {
+	if _, err := tx.ExecContext(ctx, tagged(scenario.StepSaveReport, `SELECT pg_sleep($1)`), q.Delay.Seconds()); err != nil {
 		return withContextErr(ctx, err)
 	}
 
@@ -183,7 +193,7 @@ func (s *Store) writeReport(ctx context.Context, tx *sql.Tx, runID string, r rep
 		lines = append(lines, line{"recommendation", p.ID})
 	}
 	for _, l := range lines {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO report_lines (report_id, section, item_id) VALUES ($1, $2, $3)`,
+		if _, err := tx.ExecContext(ctx, tagged(scenario.StepSaveReport, `INSERT INTO report_lines (report_id, section, item_id) VALUES ($1, $2, $3)`),
 			reportID, l.section, l.itemID); err != nil {
 			return withContextErr(ctx, err)
 		}
@@ -208,9 +218,9 @@ func (s *Store) ReportRows(ctx context.Context, runID string) (int, error) {
 // WriteAudit records how a run ended, after sleeping q.Delay on the server.
 func (s *Store) WriteAudit(ctx context.Context, e report.AuditEntry, q report.Query) (err error) {
 	defer s.observe(ctx, scenario.StepAudit)(&err)
-	_, err = s.db.ExecContext(ctx, `
+	_, err = s.conn(q).ExecContext(ctx, tagged(scenario.StepAudit, `
 		INSERT INTO audit_log (run_id, customer_id, outcome, detail)
-		SELECT $1, $2, $3, $4 FROM pg_sleep($5)`,
+		SELECT $1, $2, $3, $4 FROM pg_sleep($5)`),
 		e.RunID, e.CustomerID, string(e.Outcome), e.Detail, q.Delay.Seconds())
 	return withContextErr(ctx, err)
 }
@@ -234,14 +244,36 @@ func (s *Store) AuditEntries(ctx context.Context, runID string) ([]report.AuditE
 	return out, rows.Err()
 }
 
-// execer runs a statement: the pool, or a transaction.
-type execer interface {
+// sqlConn is how the store calls database/sql: the pool or a transaction, both of which take ctx on every
+// call. The non-context-api scenario swaps in a version that does not (see unpropagated.go).
+type sqlConn interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
+// conn returns how to call database/sql for q.
+func (s *Store) conn(q report.Query) sqlConn {
+	if q.WithoutContext {
+		return withoutContext{s.db}
+	}
+	return s.db
+}
+
+// tagged labels a statement with the step that runs it. The label shows in pg_stat_activity, so Activity
+// can say which step a running query belongs to.
+func tagged(step scenario.Step, query string) string {
+	return stepTagPrefix + string(step) + stepTagSuffix + query
+}
+
+const (
+	stepTagPrefix = "/* canceldemo:"
+	stepTagSuffix = " */ "
+)
+
 // fail sleeps q.Delay on the server and then has the server raise an error naming the step.
-func (s *Store) fail(ctx context.Context, db execer, step scenario.Step, q report.Query) error {
-	_, err := db.ExecContext(ctx, `SELECT canceldemo_fail($2) FROM pg_sleep($1)`,
+func (s *Store) fail(ctx context.Context, db sqlConn, step scenario.Step, q report.Query) error {
+	_, err := db.ExecContext(ctx, tagged(step, `SELECT canceldemo_fail($2) FROM pg_sleep($1)`),
 		q.Delay.Seconds(), "injected failure in "+string(step))
 	if err == nil {
 		return fmt.Errorf("%s: injected failure was not raised", step)
@@ -250,8 +282,8 @@ func (s *Store) fail(ctx context.Context, db execer, step scenario.Step, q repor
 }
 
 // queryAll runs a query and scans every row into a T.
-func queryAll[T any](ctx context.Context, db *sql.DB, query string, args []any, scan func(*sql.Rows, *T) error) ([]T, error) {
-	rows, err := db.QueryContext(ctx, query, args...)
+func queryAll[T any](ctx context.Context, db sqlConn, step scenario.Step, query string, args []any, scan func(*sql.Rows, *T) error) ([]T, error) {
+	rows, err := db.QueryContext(ctx, tagged(step, query), args...)
 	if err != nil {
 		return nil, withContextErr(ctx, err)
 	}
@@ -272,7 +304,9 @@ func queryAll[T any](ctx context.Context, db *sql.DB, query string, args []any, 
 
 // ActiveQuery is a statement currently running on the server for this store's application name.
 type ActiveQuery struct {
-	PID     int           `json:"pid"`
+	PID int `json:"pid"`
+	// Step is the step the query belongs to, from its tag; empty for an untagged query.
+	Step    string        `json:"step,omitempty"`
 	Query   string        `json:"query"`
 	Running time.Duration `json:"running"`
 }
@@ -298,6 +332,9 @@ func (s *Store) Activity(ctx context.Context) ([]ActiveQuery, error) {
 			return nil, fmt.Errorf("reading pg_stat_activity: %w", err)
 		}
 		q.Running = time.Duration(seconds * float64(time.Second))
+		if rest, ok := strings.CutPrefix(q.Query, stepTagPrefix); ok {
+			q.Step, _, _ = strings.Cut(rest, stepTagSuffix)
+		}
 		out = append(out, q)
 	}
 	return out, rows.Err()
