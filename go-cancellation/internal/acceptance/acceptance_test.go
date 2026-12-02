@@ -5,6 +5,7 @@ package acceptance_test
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/client"
+	"github.com/grocky/demos/go-cancellation/internal/load"
 	"github.com/grocky/demos/go-cancellation/internal/report"
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/scoring"
@@ -33,7 +35,7 @@ func TestScenarios(t *testing.T) {
 	for _, sc := range scenario.Catalog() {
 		t.Run(sc.Name, func(t *testing.T) {
 			t.Parallel()
-			st, svc, hub, c := startServer(t, dbURL, "canceldemo-acceptance-"+sc.Name)
+			st, svc, hub, c := startServer(t, dbURL, store.Options{ApplicationName: "canceldemo-acceptance-" + sc.Name})
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -98,12 +100,12 @@ func TestScenarios(t *testing.T) {
 // drainTimeout is how long each scenario's server lets runs in flight finish when it shuts down.
 const drainTimeout = time.Second
 
-// startServer serves the real layers the way `canceldemo serve --allow-shutdown` does, with a store whose
-// connections carry appName so this scenario's pg_stat_activity checks only see its own queries.
-func startServer(t *testing.T, dbURL, appName string) (*store.Store, *report.Service, *timeline.Hub, *client.Client) {
+// startServer serves the real layers the way `canceldemo serve --allow-shutdown` does. Give each test's
+// store its own ApplicationName, so its pg_stat_activity checks only see its own queries.
+func startServer(t *testing.T, dbURL string, opts store.Options) (*store.Store, *report.Service, *timeline.Hub, *client.Client) {
 	t.Helper()
-	hub := timeline.NewHub(10)
-	st, err := store.Open(t.Context(), dbURL, store.Options{ApplicationName: appName}, hub)
+	hub := timeline.NewHub(100)
+	st, err := store.Open(t.Context(), dbURL, opts, hub)
 	if err != nil {
 		t.Fatalf("store.Open() error = %v", err)
 	}
@@ -398,3 +400,63 @@ func sameSteps(a, b []scenario.Step) bool {
 	slices.Sort(b)
 	return slices.Equal(a, b)
 }
+
+// TestPoolExhaustion is the pool-exhaustion scenario: a burst of runs that all hang up at once, on a server
+// with a 5-connection pool, and a healthy probe run alongside. When the burst's work is cancelled, the pool
+// frees within milliseconds and the probe stays fast. When the context is dropped, the burst's queries run
+// on for nobody, holding the connections the probe waits for.
+func TestPoolExhaustion(t *testing.T) {
+	t.Parallel()
+	dbURL := os.Getenv("CANCELDEMO_TEST_DATABASE_URL")
+	if dbURL == "" {
+		t.Skip("CANCELDEMO_TEST_DATABASE_URL not set; run `make test-integration`")
+	}
+	tests := []struct {
+		load     string
+		wantSlow bool // whether a probe after the burst is held up by it
+	}{
+		{load: "client-abort"},
+		{load: "dropped-context", wantSlow: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.load, func(t *testing.T) {
+			t.Parallel()
+			st, _, _, c := startServer(t, dbURL, store.Options{ApplicationName: "canceldemo-acceptance-pool-" + tc.load, MaxOpenConns: 5})
+			cfg := load.Config{
+				// The same burst for both: only how the context is handled differs.
+				Scenario:    tc.load,
+				Knobs:       json.RawMessage(`{"delays": {"load-customer": "100ms", "orders": "1s", "payments": "1s", "recommendations": "1s"}}`),
+				Concurrency: 6,
+				CancelAfter: 300 * time.Millisecond,
+				Probe:       "happy-path",
+				ProbeKnobs:  noDelays,
+				ProbeEvery:  500 * time.Millisecond,
+				Duration:    1500 * time.Millisecond,
+			}
+			var slowest time.Duration
+			err := load.Run(t.Context(), c, cfg, func(p load.Probe) {
+				t.Logf("probe %+v", p)
+				if p.Err != nil {
+					t.Errorf("probe %+v failed, want every probe to succeed, however slowly", p)
+				}
+				if !p.Baseline {
+					slowest = max(slowest, p.Latency)
+				}
+			})
+			if err != nil {
+				t.Fatalf("load.Run() error = %v", err)
+			}
+
+			if slow := slowest >= time.Second; slow != tc.wantSlow {
+				t.Errorf("slowest probe after the burst took %s, want slow (1s or more): %v", slowest, tc.wantSlow)
+			}
+			if waited := st.PoolStats().WaitCount > 0; tc.wantSlow && !waited {
+				t.Errorf("pool wait count = 0, want runs to have waited for a connection")
+			}
+		})
+	}
+}
+
+// noDelays overrides every query delay of happy-path to zero, so a probe's latency is time spent waiting
+// rather than time the scenario asks for.
+var noDelays = json.RawMessage(`{"delays": {"load-customer": "0s", "orders": "0s", "payments": "0s", "recommendations": "0s", "save-report": "0s", "audit": "0s", "notify": "0s"}}`)
