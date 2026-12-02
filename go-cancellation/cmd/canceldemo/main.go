@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/client"
+	"github.com/grocky/demos/go-cancellation/internal/load"
 	"github.com/grocky/demos/go-cancellation/internal/report"
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/scoring"
@@ -44,6 +45,7 @@ commands:
   scenarios   list the scenarios
   run         run a scenario from the terminal; Ctrl-C cancels it
   watch-db    show the demo's queries running on Postgres, live
+  load        hit the server with a burst of runs that all hang up, and time a healthy run alongside
 
 Run "canceldemo <command> -h" for a command's flags.
 `
@@ -74,6 +76,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return runScenario(ctx, rest, stdout, stderr)
 	case "watch-db":
 		return watchDB(ctx, rest, stdout, stderr)
+	case "load":
+		return runLoad(ctx, rest, stdout, stderr)
 	case "help", "-h", "--help":
 		fmt.Fprint(stdout, usage)
 		return nil
@@ -343,6 +347,68 @@ func watchDB(ctx context.Context, args []string, stdout, stderr io.Writer) error
 		case <-ticker.C:
 		}
 	}
+}
+
+func runLoad(ctx context.Context, args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("load", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	server := fs.String("server", defaultServer, "demo server URL")
+	cfg := load.Config{ProbeKnobs: load.WithoutDelays()}
+	fs.StringVar(&cfg.Scenario, "scenario", "dropped-context", "scenario to run in the burst; compare with client-abort")
+	fs.IntVar(&cfg.Concurrency, "concurrency", 20, "how many runs the burst starts at once")
+	fs.DurationVar(&cfg.CancelAfter, "cancel-after", 500*time.Millisecond, "when every run in the burst hangs up")
+	fs.StringVar(&cfg.Probe, "healthy", "happy-path", "scenario the healthy probe runs, with every delay set to zero")
+	fs.DurationVar(&cfg.ProbeEvery, "healthy-every", time.Second, "how often the healthy probe runs")
+	fs.DurationVar(&cfg.Duration, "duration", 30*time.Second, "how long to keep probing after the burst")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if cfg.Concurrency < 1 || cfg.CancelAfter <= 0 || cfg.ProbeEvery <= 0 || cfg.Duration < cfg.ProbeEvery {
+		return errors.New("--concurrency, --cancel-after and --healthy-every must be positive, and --duration at least --healthy-every")
+	}
+	c := client.New(*server, &http.Client{})
+
+	fmt.Fprintf(stdout, "healthy probe: %s with no delays, every %s\n", cfg.Probe, cfg.ProbeEvery)
+	fmt.Fprintf(stdout, "burst: %d x %s, each hanging up after %s\n\n", cfg.Concurrency, cfg.Scenario, cfg.CancelAfter)
+	fmt.Fprintf(stdout, "%8s  %10s  %s\n", "at", "probe took", "connection pool")
+	// Probes stuck behind the same backlog all finish together, in any order. Hold each one back until the
+	// probes scheduled before it are printed, so the table reads in time order.
+	held := map[int]load.Probe{}
+	next := 0
+	err := load.Run(ctx, c, cfg, func(p load.Probe) {
+		held[p.Seq] = p
+		for {
+			p, ok := held[next]
+			if !ok {
+				return
+			}
+			delete(held, next)
+			next++
+			printProbe(ctx, stdout, c, p)
+		}
+	})
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		return nil // Ctrl-C: the user stopped it
+	}
+	return err
+}
+
+// printProbe prints one probe's line, with the connection pool as it is now.
+func printProbe(ctx context.Context, stdout io.Writer, c *client.Client, p load.Probe) {
+	at := "before"
+	if !p.Baseline {
+		at = fmt.Sprintf("%.1fs", p.At.Seconds())
+	}
+	took := p.Latency.Round(time.Millisecond).String()
+	if p.Err != nil {
+		took += " (failed: " + p.Err.Error() + ")"
+	}
+	pool := "?"
+	if r, err := c.Runtime(ctx); err == nil {
+		pool = fmt.Sprintf("%d of %d in use, %d waits so far (%.1fs in all)",
+			r.Pool.InUse, r.Pool.Open, r.Pool.WaitCount, r.Pool.WaitDuration.Seconds())
+	}
+	fmt.Fprintf(stdout, "%8s  %10s  %s\n", at, took, pool)
 }
 
 func oneLine(s string, limit int) string {

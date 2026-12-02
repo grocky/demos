@@ -41,6 +41,7 @@ type Config struct {
 
 // Probe is the outcome of one healthy probe.
 type Probe struct {
+	Seq      int           // the probe's place in the schedule: 0 for the baseline, then 1, 2, ...
 	Baseline bool          // run before the burst, to compare with
 	At       time.Duration // when it started, since the burst started
 	Latency  time.Duration // how long the run took
@@ -77,13 +78,13 @@ func Run(ctx context.Context, r Runner, cfg Config, onProbe func(Probe)) error {
 	defer ticker.Stop()
 	// Counted rather than timed: on a real clock ticks land a little late, and the last would miss Duration.
 probing:
-	for range cfg.Duration / cfg.ProbeEvery {
+	for seq := 1; seq <= int(cfg.Duration/cfg.ProbeEvery); seq++ {
 		select {
 		case <-ctx.Done():
 			break probing
 		case now := <-ticker.C:
 			at := now.Sub(start)
-			wg.Go(func() { report(probe(ctx, r, cfg, Probe{At: at})) })
+			wg.Go(func() { report(probe(ctx, r, cfg, Probe{Seq: seq, At: at})) })
 		}
 	}
 	wg.Wait()

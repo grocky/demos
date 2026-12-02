@@ -76,10 +76,10 @@ func TestRunBurstsThenProbes(t *testing.T) {
 			}
 		}
 		want := []load.Probe{
-			{Baseline: true, Latency: probeTakes},
-			{At: time.Second, Latency: probeTakes},
-			{At: 2 * time.Second, Latency: probeTakes},
-			{At: 3 * time.Second, Latency: probeTakes},
+			{Seq: 0, Baseline: true, Latency: probeTakes},
+			{Seq: 1, At: time.Second, Latency: probeTakes},
+			{Seq: 2, At: 2 * time.Second, Latency: probeTakes},
+			{Seq: 3, At: 3 * time.Second, Latency: probeTakes},
 		}
 		if !slices.Equal(probes, want) {
 			t.Errorf("probes = %+v, want %+v", probes, want)
