@@ -142,7 +142,7 @@ Each row is one kind of cancellation. Each becomes at least one named scenario (
 | 1 | Explicit cancel (client abort) | `WithCancel`, HTTP request ctx | UI Cancel button, CLI Ctrl-C or `--cancel-after` | UI / CLI | HTTP, app, DB | Closing the connection cancels `r.Context()`; the Postgres query disappears from `pg_stat_activity`. |
 | 2 | Request deadline | `WithTimeoutCause` | Server `requestTimeout` knob | HTTP | app, DB | `ctx.Err()` is `DeadlineExceeded`; `context.Cause` is `ErrRequestTimeout`. |
 | 3 | Per-step deadline | `WithTimeoutCause` | `queryTimeout` knob shorter than the request | App / DB | DB, then app | A child deadline fires without cancelling the parent; the app can fall back and continue. |
-| 4 | Deadline propagation across processes | `WithDeadline` from header | CLI `--timeout` or UI timeout field | CLI / UI | HTTP and below | Without the header, the server keeps working after the client gave up. With it, the server stops at the same moment. |
+| 4 | Deadline propagation across processes | `WithDeadlineCause` from the `X-Request-Deadline` header | `clientTimeout` knob or CLI `--timeout`, with `propagateDeadline` / `--propagate-deadline` | CLI / UI | HTTP and below | Without the header, the server never learns the client's deadline: it stops only if the hang-up reaches it, and only knows the client went away. With it, the server stops on its own at the deadline, records `ErrClientDeadline` as the cause at every layer, and reports back to the client. A deadline already passed is refused with 504 before any work starts. |
 | 5 | Sibling failure (fail fast) | `errgroup.WithContext` | `failStep` knob on one fan-out query | App | other fan-out queries | One query errors; the other two are cancelled mid-flight. |
 | 6 | Cancel with cause | `WithCancelCause`, `context.Cause` | Any of the above | Any | All | Every timeline event records both `Err` and `Cause`, so the audience sees *why*, not just *that*. |
 | 7 | Transaction rollback | `BeginTx(ctx)` | Cancel during step 4 | Any | DB | `database/sql` rolls the transaction back; no partial report rows exist afterwards. |
@@ -179,7 +179,8 @@ type Knobs struct {
     Propagation    map[Boundary]Mode      // how ctx crosses each boundary; default "propagate" (section 6)
     ScoreMode      ScoreMode              // how the no-ctx scoring step is called (section 6)
     ClientCancelAfter time.Duration       // client-side; used by CLI and UI, never sent to the server
-    PropagateDeadline bool                // client sends X-Request-Deadline
+    ClientTimeout     time.Duration       // client-side; the client gives up and hangs up after this long
+    PropagateDeadline bool                // client sends its deadline (less a margin) in X-Request-Deadline
 }
 
 type Scenario struct {
@@ -199,8 +200,8 @@ type Scenario struct {
 | `client-abort` | 1, 6, 9 | 10s fan-out delays; client cancels at 1.5s | All three fan-out queries cancelled with `Canceled`; queries gone from `pg_stat_activity` within ~100ms; `AfterFunc` cleanup ran. |
 | `request-timeout` | 2, 6 | `RequestTimeout=2s`, fan-out delay 5s | Cause `ErrRequestTimeout` at every layer; the stream's result line carries the error and cause. (No 504: the streamed response's 200 status is sent before the deadline fires.) |
 | `query-timeout-fallback` | 3 | `QueryTimeout=500ms`, recommendations delay 3s | Only recommendations is cancelled (`ErrQueryTimeout`); app returns the report without recommendations, listed in `skipped`; request succeeds. A required step timing out instead fails the run with `ErrQueryTimeout` as its cause. |
-| `deadline-not-propagated` | 4 | client `--timeout=1s`, `PropagateDeadline=false`, delay 5s | Client gives up at 1s **and closes the connection**, so the server is cancelled by disconnect (type 1), not by deadline. Contrast with the next scenario. |
-| `deadline-propagated` | 4, 2 | same, `PropagateDeadline=true` | Server ctx has a deadline from the header; cancellation cause is the propagated deadline; the server stops at the same time as the client, even if a proxy kept the connection open. |
+| `deadline-not-propagated` | 4 | `clientTimeout=1s`, fan-out delay 5s | Client gives up at 1s **and closes the connection**, so the server is cancelled by disconnect (type 1), not by deadline: plain `context canceled`, no cause, no answer for the client. Over a direct connection that still stops the work; through a proxy that keeps the upstream connection open, it would not (described, not demoed). |
+| `deadline-propagated` | 4, 2 | same, `propagateDeadline=true` | The client sends its deadline less a 250ms margin, so the answer can travel back. The server's ctx carries it; at 750ms every layer is cancelled with cause `ErrClientDeadline`, and the client receives the failed result line before its own 1s limit, without hanging up. |
 | `fan-out-fail-fast` | 5, 6 | payments query raises an error at 1s, others delay 10s | Orders and recommendations cancelled; cause is the payments error. |
 | `rollback-on-cancel` | 7 | save-report delay 5s, slept on the server between the header insert and the line inserts; client cancels at 1.5s, about 0.9s into the save | Transaction rolled back; the run's report has zero rows (`reports` and `report_lines` are keyed by run ID, so the acceptance suite counts them). The success scenarios expect their rows saved. |
 | `detached-audit` | 8, 9 | 10s fan-out delays, audit delay 1s, `AuditTimeout=3s`; client cancels at 1.5s | `AfterFunc` cleanup runs at the moment of cancel, before the queries notice. The audit starts after the queries are cancelled and finishes a second after the client left; the audit row records the run as cancelled. The server waits for it before `finished`. Every scenario is audited exactly once, so the acceptance suite checks this for all of them. |
