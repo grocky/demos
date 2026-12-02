@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -139,6 +140,7 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	knobs := fs.String("knobs", "", `knob overrides as JSON, e.g. '{"delays": {"load-customer": "5s"}}'`)
 	cancelAfter := fs.Duration("cancel-after", 0, "cancel the run from the client after this long\n(default: the scenario's clientCancelAfter; 0 = never)")
 	timeout := fs.Duration("timeout", 0, "give up on the run after this long\n(default: the scenario's clientTimeout; 0 = wait)")
+	shutdownAfter := fs.Duration("shutdown-server-after", 0, "ask the server to shut down after this long; it must run with --allow-shutdown\n(default: the scenario's shutdownServerAfter; 0 = never)")
 	propagate := fs.Bool("propagate-deadline", false, "send the --timeout deadline to the server in "+web.DeadlineHeader+"\n(default: the scenario's propagateDeadline)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -157,6 +159,9 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	}
 	if !flagSet(fs, "propagate-deadline") {
 		*propagate = sk.PropagateDeadline
+	}
+	if !flagSet(fs, "shutdown-server-after") {
+		*shutdownAfter = sk.ShutdownServerAfter.Std()
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
@@ -181,6 +186,26 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 	began := time.Now()
 	seen := 0
 	fmt.Fprintf(stdout, "%8s  %-6s  %-15s  %-9s  %s\n", "elapsed", "layer", "step", "what", "detail")
+	if *shutdownAfter > 0 {
+		// The shutdown request runs alongside the stream and prints to the same output.
+		stdout = &lockedWriter{w: stdout}
+		asked := make(chan struct{})
+		t := time.AfterFunc(*shutdownAfter, func() {
+			defer close(asked)
+			msg := "asked the server to shut down"
+			// The request to shut down is not part of the run: it must not be cancelled with it.
+			if err := c.Shutdown(context.WithoutCancel(ctx)); err != nil {
+				msg = err.Error()
+			}
+			fmt.Fprintln(stdout, client.FormatEvent(timeline.Event{
+				Elapsed: time.Since(began), Layer: timeline.LayerClient, Kind: timeline.KindInfo, Message: msg}))
+		})
+		defer func() {
+			if !t.Stop() {
+				<-asked
+			}
+		}()
+	}
 	runID, err := c.Run(ctx, start, client.RunOptions{PropagateDeadline: *propagate}, func(l web.RunLine) {
 		switch {
 		case l.Type == "event":
@@ -243,6 +268,18 @@ func scenarioKnobs(ctx context.Context, c *client.Client, name, overrides string
 		}
 	}
 	return scenario.Knobs{}, fmt.Errorf("unknown scenario %q (see `canceldemo scenarios`)", name)
+}
+
+// lockedWriter serialises writes from more than one goroutine.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
 
 func watchDB(ctx context.Context, args []string, stdout, stderr io.Writer) error {

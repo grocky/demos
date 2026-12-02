@@ -25,6 +25,9 @@ function showDescription() {
     notes.push(`The client gives up after ${s.knobs.clientTimeout}` +
       (s.knobs.propagateDeadline ? `, and sends that deadline to the server in ${DEADLINE_HEADER}.` : ", without telling the server."));
   }
+  if (s && s.knobs.shutdownServerAfter) {
+    notes.push(`The client asks the server to shut down after ${s.knobs.shutdownServerAfter} (start it with --allow-shutdown).`);
+  }
   $("auto-cancel").textContent = notes.join(" ");
 }
 
@@ -113,6 +116,19 @@ async function startRun() {
         controller.abort();
       }, timeout)
     : null;
+  const shutdownAfter = parseDuration(knob("shutdownServerAfter"));
+  const shutdownTimer = shutdownAfter
+    ? setTimeout(async () => {
+        // Not tied to this run's AbortController: asking the server to shut down is not part of the run.
+        try {
+          const resp = await fetch("/api/admin/shutdown", { method: "POST" });
+          clientEvent("info", resp.ok ? "asked the server to shut down"
+            : `shutdown refused: ${resp.status} (is the server running with --allow-shutdown?)`);
+        } catch (err) {
+          clientEvent("info", `shutdown request failed: ${err.message}`);
+        }
+      }, shutdownAfter)
+    : null;
   const headers = { "Content-Type": "application/json" };
   if (timeout && knob("propagateDeadline")) {
     headers[DEADLINE_HEADER] = new Date(Date.now() + timeout - DEADLINE_MARGIN_MS).toISOString();
@@ -145,6 +161,7 @@ async function startRun() {
   } finally {
     clearTimeout(autoCancel);
     clearTimeout(timer);
+    clearTimeout(shutdownTimer);
     setRunning(false);
     controller = null;
   }
