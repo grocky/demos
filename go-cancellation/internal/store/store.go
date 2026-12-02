@@ -228,6 +228,25 @@ func (s *Store) WriteAudit(ctx context.Context, e report.AuditEntry, q report.Qu
 	return withContextErr(ctx, err)
 }
 
+// Notify records that customerID was told run runID's report is ready, after sleeping q.Delay on the server
+// (standing in for a slow mail or push service).
+func (s *Store) Notify(ctx context.Context, runID string, customerID int64, q report.Query) (err error) {
+	defer s.observe(ctx, scenario.StepNotify)(&err)
+	_, err = s.conn(q).ExecContext(ctx, tagged(scenario.StepNotify, `
+		INSERT INTO notifications (run_id, customer_id) SELECT $1, $2 FROM pg_sleep($3)`),
+		runID, customerID, q.Delay.Seconds())
+	return withContextErr(ctx, err)
+}
+
+// Notifications counts the notifications sent for run runID.
+func (s *Store) Notifications(ctx context.Context, runID string) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM notifications WHERE run_id = $1`, runID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("counting notifications: %w", err)
+	}
+	return n, nil
+}
+
 // AuditEntries returns the audit entries for run runID, oldest first.
 func (s *Store) AuditEntries(ctx context.Context, runID string) ([]report.AuditEntry, error) {
 	rows, err := s.db.QueryContext(ctx,

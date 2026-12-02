@@ -373,3 +373,42 @@ func TestNonContextAPIIgnoresCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestNotify(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-notify")
+
+	tests := []struct {
+		name     string
+		q        report.Query
+		cancelAt time.Duration
+		wantErr  error
+		wantSent int
+	}{
+		{name: "sends the notification", q: report.Query{Delay: 100 * time.Millisecond}, wantSent: 1},
+		{name: "cancelled before it is sent", q: report.Query{Delay: 3 * time.Second},
+			cancelAt: 300 * time.Millisecond, wantErr: context.Canceled},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runID := "notify-" + rand.Text()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelAt > 0 {
+				time.AfterFunc(tc.cancelAt, cancel)
+			}
+
+			if err := s.Notify(ctx, runID, 1, tc.q); !errors.Is(err, tc.wantErr) {
+				t.Errorf("Notify() error = %v, want %v", err, tc.wantErr)
+			}
+			sent, err := s.Notifications(t.Context(), runID)
+			if err != nil {
+				t.Fatalf("Notifications() error = %v", err)
+			}
+			if sent != tc.wantSent {
+				t.Errorf("Notifications(%s) = %d, want %d", runID, sent, tc.wantSent)
+			}
+		})
+	}
+}

@@ -91,3 +91,11 @@ CREATE TABLE audit_log (
     detail      TEXT NOT NULL,
     written_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Notifications sent to customers once their report is saved. Sent in the background, after the response.
+CREATE TABLE notifications (
+    id          BIGSERIAL PRIMARY KEY,
+    run_id      TEXT NOT NULL,
+    customer_id BIGINT NOT NULL REFERENCES customers (id),
+    sent_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
