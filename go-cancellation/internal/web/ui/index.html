@@ -25,6 +25,11 @@
         <button id="start" type="button">Start</button>
         <button id="cancel" type="button" disabled>Cancel</button>
       </div>
+      <p id="auto-cancel" class="description"></p>
+
+      <h2 class="panel-heading">Running on Postgres</h2>
+      <p class="description">Live from <code>pg_stat_activity</code>, every 250ms.</p>
+      <ul id="activity" class="activity"><li class="none">nothing running</li></ul>
     </section>
 
     <section aria-label="Timeline">

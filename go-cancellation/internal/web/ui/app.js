@@ -12,9 +12,24 @@ async function loadScenarios() {
   showDescription();
 }
 
+function selectedScenario() {
+  return scenarios.find((s) => s.name === $("scenario").value);
+}
+
 function showDescription() {
-  const s = scenarios.find((s) => s.name === $("scenario").value);
+  const s = selectedScenario();
   $("description").textContent = s ? s.description : "";
+  const after = s && s.knobs.clientCancelAfter;
+  $("auto-cancel").textContent = after ? `The client will cancel automatically after ${after}.` : "";
+}
+
+// parseDuration understands the Go duration strings the server uses for knobs ("1.5s", "250ms", "1m30s").
+function parseDuration(s) {
+  if (!s) return 0;
+  const units = { h: 3600e3, m: 60e3, s: 1e3, ms: 1, us: 1e-3, "µs": 1e-3, ns: 1e-6 };
+  let ms = 0;
+  for (const [, n, unit] of s.matchAll(/([\d.]+)(h|ms|m|s|us|µs|ns)/g)) ms += parseFloat(n) * units[unit];
+  return ms;
 }
 
 function addEvent(e) {
@@ -29,6 +44,16 @@ function addEvent(e) {
     if (i === 1) td.className = `layer layer-${e.layer}`;
     row.append(td);
   });
+  $("events").append(row);
+}
+
+function addSeparator(text) {
+  const row = document.createElement("tr");
+  row.className = "after-hangup";
+  const td = document.createElement("td");
+  td.colSpan = 5;
+  td.textContent = text;
+  row.append(td);
   $("events").append(row);
 }
 
@@ -60,6 +85,13 @@ async function startRun() {
   setRunning(true);
   clientEvent("start", "fetch POST /api/runs");
 
+  // The scenario's automatic client cancel, with any override from the knobs box applied.
+  const overridden = knobs && "clientCancelAfter" in knobs;
+  const cancelAfter = parseDuration(overridden ? knobs.clientCancelAfter : selectedScenario().knobs.clientCancelAfter);
+  const autoCancel = cancelAfter ? setTimeout(() => controller.abort(), cancelAfter) : null;
+  let runId = null;
+  seen = 0;
+
   try {
     const resp = await fetch("/api/runs", {
       method: "POST",
@@ -71,18 +103,61 @@ async function startRun() {
       $("result").textContent = `${resp.status}: ${await resp.text()}`;
       return;
     }
-    $("run-id").textContent = resp.headers.get("X-Run-Id");
+    runId = resp.headers.get("X-Run-Id");
+    $("run-id").textContent = runId;
     await readStream(resp.body);
   } catch (err) {
     if (err.name === "AbortError") {
       clientEvent("cancelled", "AbortController.abort(): connection closed");
       $("result").textContent = "Cancelled by the client.";
+      if (runId) await showAfterHangUp(runId);
     } else {
       $("result").textContent = `Request failed: ${err.message}`;
     }
   } finally {
+    clearTimeout(autoCancel);
     setRunning(false);
     controller = null;
+  }
+}
+
+let seen = 0; // server events received on the stream for the current run
+
+// showAfterHangUp fetches what the server recorded after the client stopped listening: the cancellation
+// landing in each layer, and any work that carried on regardless.
+async function showAfterHangUp(runId) {
+  for (let i = 0; i < 150; i++) {
+    const resp = await fetch(`/api/runs/${encodeURIComponent(runId)}/events`);
+    if (!resp.ok) return;
+    const events = await resp.json();
+    if (events.length && events[events.length - 1].kind === "finished") {
+      addSeparator(`After the client hung up (from GET /api/runs/${runId}/events):`);
+      events.slice(seen).forEach(addEvent);
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+async function pollActivity() {
+  try {
+    const resp = await fetch("/api/db/activity");
+    const queries = resp.ok ? await resp.json() : [];
+    const items = queries.map((q) => {
+      const li = document.createElement("li");
+      li.className = "running";
+      li.textContent = `pid ${q.pid} · ${(q.running / 1e9).toFixed(1)}s · ${q.query.replace(/\s+/g, " ")}`;
+      return li;
+    });
+    if (!items.length) {
+      const li = document.createElement("li");
+      li.className = "none";
+      li.textContent = resp.ok ? "nothing running" : "activity unavailable";
+      items.push(li);
+    }
+    $("activity").replaceChildren(...items);
+  } catch {
+    // The server may be restarting; try again on the next tick.
   }
 }
 
@@ -102,6 +177,7 @@ async function readStream(body) {
 
 function handleLine(line) {
   if (line.type === "event") {
+    seen++;
     addEvent(line.event);
     return;
   }
@@ -116,3 +192,4 @@ $("scenario").addEventListener("change", showDescription);
 $("start").addEventListener("click", startRun);
 $("cancel").addEventListener("click", () => controller && controller.abort());
 loadScenarios();
+setInterval(pollActivity, 250);
