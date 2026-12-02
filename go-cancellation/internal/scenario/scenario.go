@@ -113,7 +113,7 @@ type Scenario struct {
 }
 
 var (
-	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations}
+	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepSaveReport}
 	fanOutSteps = []Step{StepOrders, StepPayments, StepRecommendations}
 )
 
@@ -211,7 +211,7 @@ func Catalog() []Scenario {
 			},
 			Expect: Expectation{
 				Outcome:   OutcomeReport,
-				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments},
+				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepSaveReport},
 				Cancelled: []Step{StepRecommendations},
 				Cause:     "query timeout",
 				Skipped:   []Step{StepRecommendations},

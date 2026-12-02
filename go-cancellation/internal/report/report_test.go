@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"testing"
@@ -18,7 +19,8 @@ import (
 // fakeStore behaves like a well-behaved database: each call takes q.Delay, or returns early with the
 // context's error if the context is cancelled first.
 type fakeStore struct {
-	err error // returned by LoadCustomer after its delay
+	err   error                    // returned by LoadCustomer after its delay
+	saved map[string]report.Report // reports saved, by run ID
 }
 
 var (
@@ -74,6 +76,14 @@ func (fakeStore) Recommendations(ctx context.Context, id int64, q report.Query) 
 	return products, nil
 }
 
+func (f fakeStore) SaveReport(ctx context.Context, runID string, r report.Report, q report.Query) error {
+	if err := wait(ctx, q); err != nil {
+		return err
+	}
+	f.saved[runID] = r
+	return nil
+}
+
 var errBoom = errors.New("boom")
 
 func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
@@ -111,6 +121,7 @@ func TestGenerate(t *testing.T) {
 		store         fakeStore
 		delays        map[scenario.Step]scenario.Duration
 		queryTimeout  time.Duration // per step; 0 = none
+		saveDelay     time.Duration // how long saving the report takes
 		failStep      scenario.Step // this step's query fails after its delay
 		cancelAfter   time.Duration // caller cancels; 0 = never
 		callerTimeout time.Duration // caller's own deadline, with cause errRequestTimeout; 0 = none
@@ -120,8 +131,9 @@ func TestGenerate(t *testing.T) {
 		wantEvents    []timeline.Event
 	}{
 		{
-			name:   "loads the customer, then gathers the rest in parallel",
-			delays: delays(200, 300, 250, 400),
+			name:      "loads the customer, then gathers the rest in parallel",
+			delays:    delays(200, 300, 250, 400),
+			saveDelay: ms(500),
 			wantReport: report.Report{
 				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
 			},
@@ -134,6 +146,8 @@ func TestGenerate(t *testing.T) {
 				ev(ms(450), scenario.StepPayments, timeline.KindDone),
 				ev(ms(500), scenario.StepOrders, timeline.KindDone),
 				ev(ms(600), scenario.StepRecommendations, timeline.KindDone),
+				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
+				ev(ms(1100), scenario.StepSaveReport, timeline.KindDone),
 			},
 		},
 		{
@@ -173,6 +187,25 @@ func TestGenerate(t *testing.T) {
 			},
 		},
 		{
+			name:        "cancelling while saving the report fails the run and saves nothing",
+			delays:      delays(100, 200, 200, 200),
+			saveDelay:   ms(5000),
+			cancelAfter: ms(1500),
+			wantErr:     context.Canceled,
+			wantEvents: []timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(100), scenario.StepOrders, timeline.KindStart),
+				ev(ms(100), scenario.StepPayments, timeline.KindStart),
+				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				ev(ms(300), scenario.StepOrders, timeline.KindDone),
+				ev(ms(300), scenario.StepPayments, timeline.KindDone),
+				ev(ms(300), scenario.StepRecommendations, timeline.KindDone),
+				ev(ms(300), scenario.StepSaveReport, timeline.KindStart),
+				cancelled(ms(1500), scenario.StepSaveReport, "client went away"),
+			},
+		},
+		{
 			name:     "one parallel query failing cancels the others, with the failure as the cause",
 			delays:   delays(100, 10_000, 1000, 10_000),
 			failStep: scenario.StepPayments,
@@ -207,6 +240,8 @@ func TestGenerate(t *testing.T) {
 				timedOut(ms(600), scenario.StepRecommendations, "query timeout: recommendations took longer than 500ms"),
 				{Elapsed: ms(600), Layer: timeline.LayerApp, Step: string(scenario.StepRecommendations), Kind: timeline.KindInfo,
 					Message: "optional: continuing without it"},
+				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
+				ev(ms(600), scenario.StepSaveReport, timeline.KindDone),
 			},
 		},
 		{
@@ -260,9 +295,14 @@ func TestGenerate(t *testing.T) {
 					defer cancelTimeout()
 				}
 
-				svc := report.NewService(tc.store, hub)
-				got, err := svc.Generate(ctx, report.Request{CustomerID: 1, Knobs: scenario.Knobs{
-					Delays:       tc.delays,
+				st := tc.store
+				st.saved = map[string]report.Report{}
+				knobDelays := maps.Clone(tc.delays)
+				knobDelays[scenario.StepSaveReport] = scenario.Duration(tc.saveDelay)
+
+				svc := report.NewService(st, hub)
+				got, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1, Knobs: scenario.Knobs{
+					Delays:       knobDelays,
 					QueryTimeout: scenario.Duration(tc.queryTimeout),
 					FailStep:     tc.failStep,
 				}})
@@ -275,6 +315,13 @@ func TestGenerate(t *testing.T) {
 				}
 				if !reflect.DeepEqual(got, tc.wantReport) {
 					t.Errorf("Generate() = %+v, want %+v", got, tc.wantReport)
+				}
+				wantSaved := map[string]report.Report{}
+				if tc.wantErr == nil {
+					wantSaved["run-1"] = tc.wantReport
+				}
+				if !reflect.DeepEqual(st.saved, wantSaved) {
+					t.Errorf("saved reports = %+v, want %+v", st.saved, wantSaved)
 				}
 				assertEvents(t, run, tc.wantEvents)
 			})

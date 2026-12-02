@@ -164,7 +164,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		rep, err := s.gen.Generate(ctx, report.Request{CustomerID: body.CustomerID, Knobs: knobs})
+		rep, err := s.gen.Generate(ctx, report.Request{RunID: runID, CustomerID: body.CustomerID, Knobs: knobs})
 		done <- outcome{rep, err}
 	}()
 

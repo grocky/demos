@@ -67,10 +67,14 @@ type Store interface {
 	Orders(ctx context.Context, customerID int64, q Query) ([]Order, error)
 	Payments(ctx context.Context, customerID int64, q Query) ([]Payment, error)
 	Recommendations(ctx context.Context, customerID int64, q Query) ([]Product, error)
+	// SaveReport stores r as the report of run runID, all or nothing.
+	SaveReport(ctx context.Context, runID string, r Report, q Query) error
 }
 
 // Request asks for one report.
 type Request struct {
+	// RunID identifies the run the report is saved under.
+	RunID      string
 	CustomerID int64
 	Knobs      scenario.Knobs
 }
@@ -86,8 +90,8 @@ func NewService(store Store, hub *timeline.Hub) *Service {
 	return &Service{store: store, hub: hub}
 }
 
-// Generate builds the report for req.CustomerID: it loads the customer, then gathers their orders, payments
-// and recommendations in parallel. It stops as soon as ctx is cancelled and returns an error wrapping
+// Generate builds the report for req.CustomerID: it loads the customer, gathers their orders, payments and
+// recommendations in parallel, then saves the report under req.RunID. It stops as soon as ctx is cancelled and returns an error wrapping
 // ctx.Err().
 func (s *Service) Generate(ctx context.Context, req Request) (Report, error) {
 	id := req.CustomerID
@@ -132,6 +136,13 @@ func (s *Service) Generate(ctx context.Context, req Request) (Report, error) {
 	})
 	if err := g.Wait(); err != nil {
 		return Report{}, fmt.Errorf("gathering data for customer %d: %w", id, err)
+	}
+
+	_, err = runStep(ctx, s, scenario.StepSaveReport, req.Knobs, func(ctx context.Context, q Query) (struct{}, error) {
+		return struct{}{}, s.store.SaveReport(ctx, req.RunID, rep, q)
+	})
+	if err != nil {
+		return Report{}, fmt.Errorf("saving report for customer %d: %w", id, err)
 	}
 	return rep, nil
 }

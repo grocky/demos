@@ -140,13 +140,14 @@ func TestStartRunStreamsEventsThenTheResult(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); ct != "application/x-ndjson" {
 		t.Errorf("Content-Type = %q, want application/x-ndjson", ct)
 	}
-	if resp.Header.Get("X-Run-Id") == "" {
+	runID := resp.Header.Get("X-Run-Id")
+	if runID == "" {
 		t.Errorf("X-Run-Id header is empty, want the run ID")
 	}
 
 	req := <-gen.gotReq
-	if req.CustomerID != 1 || req.Knobs.RequestTimeout.Std() != 3*time.Second {
-		t.Errorf("generator got %+v, want customer 1 with the requestTimeout override applied", req)
+	if req.RunID != runID || req.CustomerID != 1 || req.Knobs.RequestTimeout.Std() != 3*time.Second {
+		t.Errorf("generator got %+v, want run %s for customer 1 with the requestTimeout override applied", req, runID)
 	}
 
 	lines := bufio.NewScanner(resp.Body)
