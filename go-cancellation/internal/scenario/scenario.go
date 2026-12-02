@@ -248,6 +248,29 @@ func Catalog() []Scenario {
 			},
 		},
 		{
+			Name: "graceful-shutdown",
+			Description: "At 1s the client asks the server to shut down (it must run with --allow-shutdown). " +
+				"Phase 1, draining: new connections are refused, and the run carries on for the server's " +
+				"--drain-timeout. Shutdown alone never cancels it. Phase 2: the server cancels its base " +
+				"context with ErrServerShutdown, the queries stop, and the client, still connected, is told why.",
+			Knobs: Knobs{
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(10 * time.Second),
+					StepPayments:        Duration(10 * time.Second),
+					StepRecommendations: Duration(10 * time.Second),
+				},
+				ShutdownServerAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeFailed,
+				Done:      []Step{StepLoadCustomer},
+				Cancelled: fanOutSteps,
+				Cause:     "server shutting down",
+				CleanedUp: true,
+			},
+		},
+		{
 			Name: "fan-out-fail-fast",
 			Description: "Payments fails after 1s while orders and recommendations would take 10s. Without " +
 				"payments there is no report, so the errgroup cancels the other two at once, with the " +
