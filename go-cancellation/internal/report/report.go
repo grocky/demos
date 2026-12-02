@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -59,6 +60,8 @@ type Report struct {
 	Orders          []Order   `json:"orders"`
 	Payments        []Payment `json:"payments"`
 	Recommendations []Product `json:"recommendations"`
+	// Score is the customer's loyalty score, from the scoring library.
+	Score int `json:"score"`
 	// Skipped lists optional steps left out because they timed out.
 	Skipped []scenario.Step `json:"skipped,omitempty"`
 }
@@ -117,15 +120,20 @@ type Request struct {
 
 // Service generates reports.
 type Service struct {
-	store Store
-	hub   *timeline.Hub
+	store  Store
+	scorer Scorer
+	hub    *timeline.Hub
+
+	busyScorers       atomic.Int64 // see ScoringStats
+	scoringGoroutines atomic.Int64
 
 	background sync.WaitGroup // work started for a run that outlives its request
 }
 
-// NewService returns a Service that reads from store and records what it does in hub.
-func NewService(store Store, hub *timeline.Hub) *Service {
-	return &Service{store: store, hub: hub}
+// NewService returns a Service that reads from store, scores customers with scorer, and records what it
+// does in hub.
+func NewService(store Store, scorer Scorer, hub *timeline.Hub) *Service {
+	return &Service{store: store, scorer: scorer, hub: hub}
 }
 
 // Generate builds the report for req.CustomerID: it loads the customer, gathers their orders, payments and
@@ -264,6 +272,10 @@ func (s *Service) generate(ctx context.Context, req Request) (Report, error) {
 	})
 	if err := g.Wait(); err != nil {
 		return Report{}, fmt.Errorf("gathering data for customer %d: %w", id, err)
+	}
+
+	if rep.Score, err = s.score(ctx, req, rep); err != nil {
+		return Report{}, fmt.Errorf("scoring customer %d: %w", id, err)
 	}
 
 	_, err = runStep(ctx, s, scenario.StepSaveReport, req.Knobs, func(ctx context.Context, q Query) (struct{}, error) {

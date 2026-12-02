@@ -14,6 +14,7 @@ import (
 
 	"github.com/grocky/demos/go-cancellation/internal/report"
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
+	"github.com/grocky/demos/go-cancellation/internal/scoring"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 )
 
@@ -37,8 +38,36 @@ var (
 
 var errInjected = errors.New("injected failure")
 
+// fakeScore is what fakeScorer scores every customer.
+const fakeScore = 42
+
+// fakeScorer takes in.Work on the clock, without the CPU, so it runs on synctest's fake clock.
+type fakeScorer struct{}
+
+func (fakeScorer) Score(in scoring.Input) int {
+	time.Sleep(in.Work)
+	return fakeScore
+}
+
+func (fakeScorer) ScoreContext(ctx context.Context, in scoring.Input) (int, error) {
+	// Like the real scorer, it only checks ctx between chunks of work: with no work, it never looks.
+	if in.Work == 0 {
+		return fakeScore, nil
+	}
+	select {
+	case <-time.After(in.Work):
+		return fakeScore, nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
 // wait takes the query's delay, then fails if the query was asked to.
 func wait(ctx context.Context, q report.Query) error {
+	// Like database/sql, refuse to start on a context that is already done.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case <-time.After(q.Delay):
 	case <-ctx.Done():
@@ -196,6 +225,7 @@ func TestGenerate(t *testing.T) {
 			delays:    delays(200, 300, 250, 400),
 			saveDelay: ms(500),
 			wantReport: report.Report{
+				Score:    fakeScore,
 				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
 			},
 			wantAudit: report.AuditOK,
@@ -208,6 +238,8 @@ func TestGenerate(t *testing.T) {
 				ev(ms(450), scenario.StepPayments, timeline.KindDone),
 				ev(ms(500), scenario.StepOrders, timeline.KindDone),
 				ev(ms(600), scenario.StepRecommendations, timeline.KindDone),
+				ev(ms(600), scenario.StepScore, timeline.KindStart),
+				ev(ms(600), scenario.StepScore, timeline.KindDone),
 				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(1100), scenario.StepSaveReport, timeline.KindDone),
 			}, audited(ms(1100), ms(1100)), notified(ms(1100), ms(1100))),
@@ -278,6 +310,7 @@ func TestGenerate(t *testing.T) {
 			auditDelay:   ms(10_000),
 			auditTimeout: ms(1000),
 			wantReport: report.Report{
+				Score:    fakeScore,
 				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
 			},
 			wantEvents: []timeline.Event{
@@ -289,6 +322,8 @@ func TestGenerate(t *testing.T) {
 				ev(ms(200), scenario.StepOrders, timeline.KindDone),
 				ev(ms(200), scenario.StepPayments, timeline.KindDone),
 				ev(ms(200), scenario.StepRecommendations, timeline.KindDone),
+				ev(ms(200), scenario.StepScore, timeline.KindStart),
+				ev(ms(200), scenario.StepScore, timeline.KindDone),
 				ev(ms(200), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(200), scenario.StepSaveReport, timeline.KindDone),
 				detached(ev(ms(200), scenario.StepAudit, timeline.KindStart)),
@@ -314,6 +349,8 @@ func TestGenerate(t *testing.T) {
 				ev(ms(300), scenario.StepOrders, timeline.KindDone),
 				ev(ms(300), scenario.StepPayments, timeline.KindDone),
 				ev(ms(300), scenario.StepRecommendations, timeline.KindDone),
+				ev(ms(300), scenario.StepScore, timeline.KindStart),
+				ev(ms(300), scenario.StepScore, timeline.KindDone),
 				ev(ms(300), scenario.StepSaveReport, timeline.KindStart),
 				cleanedUp(ms(1500), "context canceled", "client went away"),
 				cancelled(ms(1500), scenario.StepSaveReport, "client went away"),
@@ -327,6 +364,7 @@ func TestGenerate(t *testing.T) {
 			propagation: map[scenario.Boundary]scenario.Mode{scenario.BoundaryAppStore: scenario.ModeDrop},
 			cancelAfter: ms(1000),
 			wantReport: report.Report{
+				Score:    fakeScore,
 				Customer: ada, Orders: orders, Payments: payments, Recommendations: products,
 			},
 			wantAudit: report.AuditOK,
@@ -340,6 +378,8 @@ func TestGenerate(t *testing.T) {
 				ev(ms(200), scenario.StepRecommendations, timeline.KindDone),
 				cleanedUp(ms(1000), "context canceled", "client went away"),
 				ev(ms(8100), scenario.StepOrders, timeline.KindDone),
+				ev(ms(8100), scenario.StepScore, timeline.KindStart),
+				ev(ms(8100), scenario.StepScore, timeline.KindDone),
 				ev(ms(8100), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(8100), scenario.StepSaveReport, timeline.KindDone),
 			}, audited(ms(8100), ms(8100)), notified(ms(8100), ms(8100))),
@@ -367,6 +407,7 @@ func TestGenerate(t *testing.T) {
 			delays:       delays(100, 200, 150, 3000),
 			queryTimeout: ms(500),
 			wantReport: report.Report{
+				Score:    fakeScore,
 				Customer: ada, Orders: orders, Payments: payments,
 				Skipped: []scenario.Step{scenario.StepRecommendations},
 			},
@@ -382,6 +423,8 @@ func TestGenerate(t *testing.T) {
 				timedOut(ms(600), scenario.StepRecommendations, "query timeout: recommendations took longer than 500ms"),
 				{Elapsed: ms(600), Layer: timeline.LayerApp, Step: string(scenario.StepRecommendations), Kind: timeline.KindInfo,
 					Message: "optional: continuing without it"},
+				ev(ms(600), scenario.StepScore, timeline.KindStart),
+				ev(ms(600), scenario.StepScore, timeline.KindDone),
 				ev(ms(600), scenario.StepSaveReport, timeline.KindStart),
 				ev(ms(600), scenario.StepSaveReport, timeline.KindDone),
 			}, audited(ms(600), ms(600)), notified(ms(600), ms(600))),
@@ -448,7 +491,7 @@ func TestGenerate(t *testing.T) {
 				knobDelays[scenario.StepSaveReport] = scenario.Duration(tc.saveDelay)
 				knobDelays[scenario.StepAudit] = scenario.Duration(tc.auditDelay)
 
-				svc := report.NewService(st, hub)
+				svc := report.NewService(st, fakeScorer{}, hub)
 				got, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1, Knobs: scenario.Knobs{
 					Delays:       knobDelays,
 					QueryTimeout: scenario.Duration(tc.queryTimeout),
@@ -546,7 +589,7 @@ func TestCleanupDoesNotRunWhenTheContextEndsAfterTheRun(t *testing.T) {
 		ctx, cancel := context.WithCancel(timeline.WithRunID(t.Context(), "run-1"))
 		st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}, notified: &sync.Map{}}
 
-		svc := report.NewService(st, hub)
+		svc := report.NewService(st, fakeScorer{}, hub)
 		if _, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1}); err != nil {
 			t.Fatalf("Generate() error = %v", err)
 		}
@@ -595,7 +638,7 @@ func TestBackgroundNotification(t *testing.T) {
 				// The request's context: an HTTP server cancels it once the handler returns.
 				ctx, cancel := context.WithCancelCause(timeline.WithRunID(t.Context(), "run-1"))
 				st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}, notified: &sync.Map{}}
-				svc := report.NewService(st, hub)
+				svc := report.NewService(st, fakeScorer{}, hub)
 
 				_, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1, Knobs: scenario.Knobs{
 					Delays:      map[scenario.Step]scenario.Duration{scenario.StepNotify: scenario.Duration(ms(1000))},
@@ -630,5 +673,137 @@ func TestBackgroundNotification(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestScoreModes(t *testing.T) {
+	const cancelAt, work = 1000, 3000
+	tests := []struct {
+		mode         scenario.ScoreMode
+		wantReturned time.Duration // when Generate returned to its caller
+		// gauges just after Generate returned
+		wantBusy, wantGoroutines int
+		wantEvents               []timeline.Event // the score step's events, once all work has stopped
+	}{
+		{
+			// No context to pass: the caller is stuck until scoring ends, then the next step sees the cancel.
+			mode:         scenario.ScoreBlocking,
+			wantReturned: ms(100 + work),
+			wantEvents: []timeline.Event{
+				ev(ms(100), scenario.StepScore, timeline.KindStart),
+				ev(ms(100+work), scenario.StepScore, timeline.KindDone),
+			},
+		},
+		{
+			// The caller stops waiting at once; the scoring runs on, then its goroutine exits.
+			mode:         scenario.ScoreAbandon,
+			wantReturned: ms(cancelAt),
+			wantBusy:     1, wantGoroutines: 1,
+			wantEvents: []timeline.Event{
+				ev(ms(100), scenario.StepScore, timeline.KindStart),
+				cancelled(ms(cancelAt), scenario.StepScore, "client went away"),
+				abandonedDone(ms(100 + work)),
+			},
+		},
+		{
+			// The version that checks ctx stops with the caller: nothing outlives the request.
+			mode:         scenario.ScoreCooperative,
+			wantReturned: ms(cancelAt),
+			wantEvents: []timeline.Event{
+				ev(ms(100), scenario.StepScore, timeline.KindStart),
+				cancelled(ms(cancelAt), scenario.StepScore, "client went away"),
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				hub := timeline.NewHub(10)
+				run := hub.StartRun("run-1")
+				ctx, cancel := context.WithCancelCause(timeline.WithRunID(t.Context(), "run-1"))
+				defer cancel(nil)
+				time.AfterFunc(ms(cancelAt), func() { cancel(errors.New("client went away")) })
+				st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}, notified: &sync.Map{}}
+				svc := report.NewService(st, fakeScorer{}, hub)
+
+				start := time.Now()
+				_, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1, Knobs: scenario.Knobs{
+					Delays: map[scenario.Step]scenario.Duration{
+						scenario.StepLoadCustomer: scenario.Duration(ms(100)),
+						scenario.StepScore:        scenario.Duration(ms(work)),
+					},
+					ScoreMode: tc.mode,
+				}})
+				returned := time.Since(start)
+				synctest.Wait()
+				gauges := svc.Scoring()
+
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("Generate() error = %v, want context.Canceled", err)
+				}
+				if returned != tc.wantReturned {
+					t.Errorf("Generate() returned after %s, want %s", returned, tc.wantReturned)
+				}
+				if gauges.Busy != tc.wantBusy || gauges.Goroutines != tc.wantGoroutines {
+					t.Errorf("Scoring() just after Generate returned = %+v, want busy %d, goroutines %d",
+						gauges, tc.wantBusy, tc.wantGoroutines)
+				}
+
+				time.Sleep(ms(work)) // long enough for any scoring left running to end
+				synctest.Wait()
+				if gauges := svc.Scoring(); gauges != (report.ScoringStats{}) {
+					t.Errorf("Scoring() once scoring is over = %+v, want nothing left", gauges)
+				}
+				var got []timeline.Event
+				events, _ := run.Since(0)
+				for _, e := range events {
+					if e.Step == string(scenario.StepScore) {
+						e.RunID = ""
+						got = append(got, e)
+					}
+				}
+				if !slices.Equal(got, tc.wantEvents) {
+					t.Errorf("score events:\n%s\nwant:\n%s", format(got), format(tc.wantEvents))
+				}
+			})
+		})
+	}
+}
+
+// abandonedDone is scoring finishing after the caller stopped waiting for it.
+func abandonedDone(elapsed time.Duration) timeline.Event {
+	e := ev(elapsed, scenario.StepScore, timeline.KindDone)
+	e.Message = "finished after the caller stopped waiting"
+	return e
+}
+
+// TestAbandonLeakyLeavesTheGoroutineBlocked runs on the real clock, not in a synctest bubble: the goroutine
+// it leaks never exits, and a bubble cannot end while one of its goroutines is blocked. The leak lasts as
+// long as the test binary, which is the point.
+func TestAbandonLeakyLeavesTheGoroutineBlocked(t *testing.T) {
+	t.Parallel()
+	hub := timeline.NewHub(10)
+	hub.StartRun("run-1")
+	ctx, cancel := context.WithCancel(timeline.WithRunID(t.Context(), "run-1"))
+	time.AfterFunc(20*time.Millisecond, cancel)
+	st := fakeStore{saved: map[string]report.Report{}, audits: map[string]report.AuditEntry{}, notified: &sync.Map{}}
+	svc := report.NewService(st, fakeScorer{}, hub)
+
+	_, err := svc.Generate(ctx, report.Request{RunID: "run-1", CustomerID: 1, Knobs: scenario.Knobs{
+		Delays:    map[scenario.Step]scenario.Duration{scenario.StepScore: scenario.Duration(100 * time.Millisecond)},
+		ScoreMode: scenario.ScoreAbandonLeaky,
+	}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Generate() error = %v, want context.Canceled", err)
+	}
+
+	// Scoring ends at 100ms. Give the goroutine ample time to exit, if it could.
+	deadline := time.Now().Add(2 * time.Second)
+	for svc.Scoring().Busy > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if got := svc.Scoring(); got != (report.ScoringStats{Busy: 0, Goroutines: 1}) {
+		t.Errorf("Scoring() after scoring ended = %+v, want busy 0 and the goroutine still there, blocked on its send", got)
 	}
 }

@@ -248,10 +248,10 @@ type Scenario struct {
 }
 
 var (
-	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepSaveReport, StepNotify}
+	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepScore, StepSaveReport, StepNotify}
 	fanOutSteps = []Step{StepOrders, StepPayments, StepRecommendations}
-	// fanOutAndLoad is every step that reads: all but saving the report.
-	fanOutAndLoad = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations}
+	// beforeSaving is every step up to saving the report: reading, then scoring.
+	beforeSaving = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepScore}
 )
 
 // Catalog returns every scenario, in the order a presenter would run them. Each call returns fresh values, so
@@ -498,7 +498,7 @@ func Catalog() []Scenario {
 			},
 			Expect: Expectation{
 				Outcome:   OutcomeReport,
-				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepSaveReport},
+				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepScore, StepSaveReport},
 				Cancelled: []Step{StepNotify},
 				Saved:     true,
 			},
@@ -541,7 +541,7 @@ func Catalog() []Scenario {
 			},
 			Expect: Expectation{
 				Outcome:   OutcomeReport,
-				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepSaveReport, StepNotify},
+				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepScore, StepSaveReport, StepNotify},
 				Cancelled: []Step{StepRecommendations},
 				Cause:     "query timeout",
 				Skipped:   []Step{StepRecommendations},
@@ -566,7 +566,7 @@ func Catalog() []Scenario {
 			},
 			Expect: Expectation{
 				Outcome:   OutcomeClientCancelled,
-				Done:      fanOutAndLoad,
+				Done:      beforeSaving,
 				Cancelled: []Step{StepSaveReport},
 				CleanedUp: true,
 			},

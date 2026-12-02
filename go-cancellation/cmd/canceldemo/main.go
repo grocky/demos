@@ -26,6 +26,7 @@ import (
 	"github.com/grocky/demos/go-cancellation/internal/client"
 	"github.com/grocky/demos/go-cancellation/internal/report"
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
+	"github.com/grocky/demos/go-cancellation/internal/scoring"
 	"github.com/grocky/demos/go-cancellation/internal/store"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 	"github.com/grocky/demos/go-cancellation/internal/web"
@@ -106,7 +107,7 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 		return err
 	}
 	logger.Info("serving", "url", "http://"+l.Addr().String(), "allow_shutdown", *allowShutdown)
-	svc := report.NewService(st, hub)
+	svc := report.NewService(st, scoring.Scorer{}, hub)
 	ws := web.NewServer(svc, st, hub, logger)
 	err = ws.Serve(ctx, l, web.ServeOptions{DrainTimeout: *drain, AllowShutdown: *allowShutdown})
 	// Background work, such as notifications, outlives the requests that started it: let it finish before

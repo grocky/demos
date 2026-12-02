@@ -1,12 +1,13 @@
 package report
 
 // This file holds the app layer's deliberately wrong context handling, and nothing else. Each function is
-// reachable only through a propagation knob, and is named in the scenario that shows its mistake. The
-// correct path in report.go stays the default.
+// reachable only through a propagation or score-mode knob, and is named in the scenario that shows its
+// mistake. The correct paths in report.go and score.go stay the default.
 
 import (
 	"context"
 
+	"github.com/grocky/demos/go-cancellation/internal/scoring"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 )
 
@@ -27,4 +28,20 @@ func dropContext(ctx context.Context) context.Context {
 // context.WithoutCancel.
 func backgroundOnRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, notifyTimeout)
+}
+
+// scoreBlocking calls a library with no context and waits for it. Nothing is wrong with the call itself; the
+// cost is that the caller can't leave: a cancel arriving mid-scoring is noticed only when scoring is over and
+// the next step looks at ctx. One call without a context delays cancellation for the whole chain.
+func (s *Service) scoreBlocking(in scoring.Input) int {
+	s.busyScorers.Add(1)
+	defer s.busyScorers.Add(-1)
+	return s.scorer.Score(in)
+}
+
+// scoreAbandoningLeaky is scoreAbandoning with one character missing: the result channel is unbuffered.
+// Once the caller has stopped waiting, nobody will ever receive from it, so when the scoring ends its
+// goroutine blocks on the send forever. Each abandoned run leaks one goroutine.
+func (s *Service) scoreAbandoningLeaky(ctx context.Context, in scoring.Input) (int, error) {
+	return s.scoreAbandoning(ctx, in, make(chan int))
 }

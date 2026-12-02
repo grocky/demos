@@ -17,6 +17,7 @@ import (
 	"github.com/grocky/demos/go-cancellation/internal/client"
 	"github.com/grocky/demos/go-cancellation/internal/report"
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
+	"github.com/grocky/demos/go-cancellation/internal/scoring"
 	"github.com/grocky/demos/go-cancellation/internal/store"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 	"github.com/grocky/demos/go-cancellation/internal/web"
@@ -110,7 +111,7 @@ func startServer(t *testing.T, dbURL, appName string) (*store.Store, *report.Ser
 	if err != nil {
 		t.Fatalf("net.Listen() error = %v", err)
 	}
-	svc := report.NewService(st, hub)
+	svc := report.NewService(st, scoring.Scorer{}, hub)
 	ws := web.NewServer(svc, st, hub, slog.New(slog.DiscardHandler))
 	ctx, stop := context.WithCancel(t.Context())
 	served := make(chan error, 1)
