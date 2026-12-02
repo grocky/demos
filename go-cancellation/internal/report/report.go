@@ -61,6 +61,24 @@ type Query struct {
 	Fail bool
 }
 
+// AuditEntry records how one run ended.
+type AuditEntry struct {
+	RunID      string
+	CustomerID int64
+	Outcome    AuditOutcome
+	// Detail is the error, or for a cancelled run its cause.
+	Detail string
+}
+
+// AuditOutcome is how a run ended, as the server saw it.
+type AuditOutcome string
+
+const (
+	AuditOK        AuditOutcome = "ok"
+	AuditFailed    AuditOutcome = "failed"
+	AuditCancelled AuditOutcome = "cancelled"
+)
+
 // Store is what the app layer needs from the database.
 type Store interface {
 	LoadCustomer(ctx context.Context, id int64, q Query) (Customer, error)

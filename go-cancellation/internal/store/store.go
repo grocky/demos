@@ -205,6 +205,35 @@ func (s *Store) ReportRows(ctx context.Context, runID string) (int, error) {
 	return n, nil
 }
 
+// WriteAudit records how a run ended, after sleeping q.Delay on the server.
+func (s *Store) WriteAudit(ctx context.Context, e report.AuditEntry, q report.Query) (err error) {
+	defer s.observe(ctx, scenario.StepAudit)(&err)
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO audit_log (run_id, customer_id, outcome, detail)
+		SELECT $1, $2, $3, $4 FROM pg_sleep($5)`,
+		e.RunID, e.CustomerID, string(e.Outcome), e.Detail, q.Delay.Seconds())
+	return withContextErr(ctx, err)
+}
+
+// AuditEntries returns the audit entries for run runID, oldest first.
+func (s *Store) AuditEntries(ctx context.Context, runID string) ([]report.AuditEntry, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT run_id, customer_id, outcome, detail FROM audit_log WHERE run_id = $1 ORDER BY id`, runID)
+	if err != nil {
+		return nil, fmt.Errorf("reading audit log: %w", err)
+	}
+	defer rows.Close()
+	var out []report.AuditEntry
+	for rows.Next() {
+		var e report.AuditEntry
+		if err := rows.Scan(&e.RunID, &e.CustomerID, &e.Outcome, &e.Detail); err != nil {
+			return nil, fmt.Errorf("reading audit log: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // execer runs a statement: the pool, or a transaction.
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)

@@ -23,6 +23,9 @@ const (
 	StepPayments        Step = "payments"
 	StepRecommendations Step = "recommendations"
 	StepSaveReport      Step = "save-report"
+	// StepAudit records how the run ended. It runs detached from the run's cancellation, so it happens
+	// however the run ends.
+	StepAudit Step = "audit"
 )
 
 // Duration is a time.Duration that reads and writes as a Go duration string ("1.5s") in JSON, so knobs are

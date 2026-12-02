@@ -81,3 +81,13 @@ CREATE TABLE report_lines (
     item_id   BIGINT NOT NULL,
     PRIMARY KEY (report_id, section, item_id)
 );
+
+-- One row per run, however it ended. Written detached from the run's cancellation.
+CREATE TABLE audit_log (
+    id          BIGSERIAL PRIMARY KEY,
+    run_id      TEXT NOT NULL,
+    customer_id BIGINT NOT NULL,
+    outcome     TEXT NOT NULL CHECK (outcome IN ('ok', 'failed', 'cancelled')),
+    detail      TEXT NOT NULL,
+    written_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

@@ -276,3 +276,48 @@ func TestSaveReport(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteAudit(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-audit")
+
+	tests := []struct {
+		name     string
+		q        report.Query
+		cancelAt time.Duration
+		wantErr  error
+		written  bool
+	}{
+		{name: "writes the entry", q: report.Query{Delay: 100 * time.Millisecond}, written: true},
+		{name: "cancelled before it is written", q: report.Query{Delay: 3 * time.Second},
+			cancelAt: 300 * time.Millisecond, wantErr: context.Canceled},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			entry := report.AuditEntry{RunID: "audit-" + rand.Text(), CustomerID: 1,
+				Outcome: report.AuditCancelled, Detail: "client went away"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelAt > 0 {
+				time.AfterFunc(tc.cancelAt, cancel)
+			}
+
+			if err := s.WriteAudit(ctx, entry, tc.q); !errors.Is(err, tc.wantErr) {
+				t.Errorf("WriteAudit() error = %v, want %v", err, tc.wantErr)
+			}
+
+			got, err := s.AuditEntries(t.Context(), entry.RunID)
+			if err != nil {
+				t.Fatalf("AuditEntries() error = %v", err)
+			}
+			var want []report.AuditEntry
+			if tc.written {
+				want = []report.AuditEntry{entry}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("AuditEntries(%s) = %+v, want %+v", entry.RunID, got, want)
+			}
+		})
+	}
+}
