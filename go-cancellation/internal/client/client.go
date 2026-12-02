@@ -11,9 +11,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
+	"github.com/grocky/demos/go-cancellation/internal/store"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 	"github.com/grocky/demos/go-cancellation/internal/web"
 )
@@ -31,23 +34,57 @@ func New(baseURL string, hc *http.Client) *Client {
 
 // Scenarios returns the server's scenario catalog.
 func (c *Client) Scenarios(ctx context.Context) ([]scenario.Scenario, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/scenarios", nil)
+	var out []scenario.Scenario
+	if err := c.getJSON(ctx, "/api/scenarios", &out); err != nil {
+		return nil, fmt.Errorf("listing scenarios: %w", err)
+	}
+	return out, nil
+}
+
+// Activity returns the demo's queries running on the Postgres server right now.
+func (c *Client) Activity(ctx context.Context) ([]store.ActiveQuery, error) {
+	var out []store.ActiveQuery
+	if err := c.getJSON(ctx, "/api/db/activity", &out); err != nil {
+		return nil, fmt.Errorf("reading database activity: %w", err)
+	}
+	return out, nil
+}
+
+// WaitForFinish polls a run's timeline every interval until the run has finished, and returns the events
+// after the first seen ones: what happened on the server after this client stopped reading the stream.
+func (c *Client) WaitForFinish(ctx context.Context, runID string, seen int, interval time.Duration) ([]timeline.Event, error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		var events []timeline.Event
+		if err := c.getJSON(ctx, "/api/runs/"+url.PathEscape(runID)+"/events", &events); err != nil {
+			return nil, fmt.Errorf("reading run %s: %w", runID, err)
+		}
+		if n := len(events); n > 0 && events[n-1].Kind == timeline.KindFinished {
+			return events[min(seen, n):], nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for run %s to finish: %w", runID, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("listing scenarios: %w", err)
+		return withContextErr(ctx, err)
 	}
 	defer resp.Body.Close()
 	if err := checkStatus(resp); err != nil {
-		return nil, fmt.Errorf("listing scenarios: %w", err)
+		return err
 	}
-	var out []scenario.Scenario
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decoding scenarios: %w", err)
-	}
-	return out, nil
+	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 // Run starts a run and calls onLine for each line of its stream as it arrives. It returns the run ID once the

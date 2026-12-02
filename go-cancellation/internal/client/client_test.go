@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,5 +117,66 @@ func TestFormatEvent(t *testing.T) {
 				t.Errorf("FormatEvent(%+v) =\n%q\nwant\n%q", tc.event, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestWaitForFinishReturnsTheEventsTheClientMissed(t *testing.T) {
+	t.Parallel()
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/runs/run-1/events" {
+			http.NotFound(w, r)
+			return
+		}
+		n := polls.Add(1)
+		events := `{"layer":"http","kind":"start"},{"layer":"db","kind":"start","step":"orders"},{"layer":"db","kind":"cancelled","step":"orders"}`
+		if n >= 3 {
+			events += `,{"layer":"http","kind":"finished"}`
+		}
+		fmt.Fprint(w, "["+events+"]")
+	}))
+	t.Cleanup(srv.Close)
+
+	// The client saw the first two events on the stream before it hung up.
+	got, err := client.New(srv.URL, srv.Client()).WaitForFinish(t.Context(), "run-1", 2, time.Millisecond)
+	if err != nil {
+		t.Fatalf("WaitForFinish() error = %v", err)
+	}
+	if len(got) != 2 || got[0].Kind != timeline.KindCancelled || got[1].Kind != timeline.KindFinished {
+		t.Errorf("WaitForFinish() = %+v, want the db cancelled event then the finished event", got)
+	}
+	if n := polls.Load(); n != 3 {
+		t.Errorf("server was polled %d times, want 3 (until the run finished)", n)
+	}
+}
+
+func TestWaitForFinishGivesUpWithItsContext(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"layer":"http","kind":"start"}]`) // never finishes
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err := client.New(srv.URL, srv.Client()).WaitForFinish(ctx, "run-1", 0, time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("WaitForFinish() error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestActivity(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `[{"pid":42,"query":"SELECT pg_sleep(10)","running":1500000000}]`)
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := client.New(srv.URL, srv.Client()).Activity(t.Context())
+	if err != nil {
+		t.Fatalf("Activity() error = %v", err)
+	}
+	if len(got) != 1 || got[0].PID != 42 || got[0].Running != 1500*time.Millisecond {
+		t.Errorf("Activity() = %+v, want pid 42 running for 1.5s", got)
 	}
 }
