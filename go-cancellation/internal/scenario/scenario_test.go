@@ -21,8 +21,10 @@ func TestCatalogIsWellFormed(t *testing.T) {
 		}
 		seen[s.Name] = true
 	}
-	if !seen["happy-path"] {
-		t.Errorf("catalog has no happy-path scenario")
+	for _, name := range []string{"happy-path", "client-abort", "request-timeout", "query-timeout-fallback"} {
+		if !seen[name] {
+			t.Errorf("catalog has no %s scenario", name)
+		}
 	}
 }
 
@@ -160,6 +162,15 @@ func TestKnobsWithOverrides(t *testing.T) {
 			},
 		},
 		{
+			name:      "overrides the per-query timeout",
+			overrides: `{"queryTimeout": "500ms"}`,
+			want: scenario.Knobs{
+				RequestTimeout: base.RequestTimeout,
+				Delays:         base.Delays,
+				QueryTimeout:   scenario.Duration(500 * time.Millisecond),
+			},
+		},
+		{
 			name:      "rejects unknown knobs",
 			overrides: `{"requestTimout": "2s"}`,
 			wantErr:   scenario.ErrInvalidKnobs,
@@ -177,6 +188,9 @@ func TestKnobsWithOverrides(t *testing.T) {
 			}
 			if got.RequestTimeout != tc.want.RequestTimeout {
 				t.Errorf("WithOverrides(%s).RequestTimeout = %v, want %v", tc.overrides, got.RequestTimeout.Std(), tc.want.RequestTimeout.Std())
+			}
+			if got.QueryTimeout != tc.want.QueryTimeout {
+				t.Errorf("WithOverrides(%s).QueryTimeout = %v, want %v", tc.overrides, got.QueryTimeout.Std(), tc.want.QueryTimeout.Std())
 			}
 			if got.ClientCancelAfter != tc.want.ClientCancelAfter {
 				t.Errorf("WithOverrides(%s).ClientCancelAfter = %v, want %v", tc.overrides, got.ClientCancelAfter.Std(), tc.want.ClientCancelAfter.Std())

@@ -52,6 +52,8 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 type Knobs struct {
 	// RequestTimeout bounds the whole run on the server. Zero means no server-side timeout.
 	RequestTimeout Duration `json:"requestTimeout,omitempty"`
+	// QueryTimeout bounds each step of the report on its own. Zero means no per-step timeout.
+	QueryTimeout Duration `json:"queryTimeout,omitempty"`
 	// Delays is how long each step's database query sleeps on the Postgres server.
 	Delays map[Step]Duration `json:"delays,omitempty"`
 	// ClientCancelAfter is when the client (UI or CLI) cancels the run by hanging up. Zero means it never
@@ -110,6 +112,35 @@ func Catalog() []Scenario {
 					StepRecommendations: Duration(10 * time.Second),
 				},
 				ClientCancelAfter: Duration(1500 * time.Millisecond),
+			},
+		},
+		{
+			Name: "request-timeout",
+			Description: "The server gives the whole run 2s, but the parallel queries take 5s. The deadline fires " +
+				"on the server, cancels every query, and each layer records why: the request timeout.",
+			Knobs: Knobs{
+				RequestTimeout: Duration(2 * time.Second),
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(5 * time.Second),
+					StepPayments:        Duration(5 * time.Second),
+					StepRecommendations: Duration(5 * time.Second),
+				},
+			},
+		},
+		{
+			Name: "query-timeout-fallback",
+			Description: "Each query gets 500ms of its own. Recommendations take 3s, so only that query is " +
+				"cancelled: its deadline is a child of the request's, not the other way round. Recommendations " +
+				"are optional, so the report comes back without them.",
+			Knobs: Knobs{
+				QueryTimeout: Duration(500 * time.Millisecond),
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(100 * time.Millisecond),
+					StepOrders:          Duration(200 * time.Millisecond),
+					StepPayments:        Duration(150 * time.Millisecond),
+					StepRecommendations: Duration(3 * time.Second),
+				},
 			},
 		},
 	}
