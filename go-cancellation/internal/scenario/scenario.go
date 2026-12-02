@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 )
 
@@ -30,6 +31,33 @@ const (
 	// only if the run is cancelled.
 	StepCleanup Step = "cleanup"
 )
+
+// Boundary is a place where the context is handed from one layer to the next.
+type Boundary string
+
+const (
+	BoundaryHTTPApp       Boundary = "http-app"       // the handler calling the report service
+	BoundaryAppStore      Boundary = "app-store"      // the service calling a store method
+	BoundaryStoreDriver   Boundary = "store-driver"   // the store calling database/sql
+	BoundaryAppBackground Boundary = "app-background" // the service starting work that outlives the request
+)
+
+// Mode is how the context crosses a boundary: correctly, or by one of the mistakes the demo shows.
+type Mode string
+
+const (
+	ModePropagate Mode = "propagate"  // passes ctx on: correct, and the default
+	ModeDrop      Mode = "drop"       // passes context.Background() instead
+	ModeNoCtxAPI  Mode = "no-ctx-api" // calls db.Query instead of db.QueryContext
+)
+
+// modesAt lists the mistakes each boundary can show, besides propagating correctly.
+var modesAt = map[Boundary][]Mode{
+	BoundaryHTTPApp:       nil,
+	BoundaryAppStore:      {ModeDrop},
+	BoundaryStoreDriver:   {ModeNoCtxAPI},
+	BoundaryAppBackground: nil,
+}
 
 // Duration is a time.Duration that reads and writes as a Go duration string ("1.5s") in JSON, so knobs are
 // readable in the UI, the CLI and the API.
@@ -66,6 +94,8 @@ type Knobs struct {
 	AuditTimeout Duration `json:"auditTimeout,omitempty"`
 	// Delays is how long each step's database query sleeps on the Postgres server.
 	Delays map[Step]Duration `json:"delays,omitempty"`
+	// Propagation sets how the context crosses each boundary. Boundaries not listed propagate it.
+	Propagation map[Boundary]Mode `json:"propagation,omitempty"`
 	// FailStep names a step whose query raises an error on the database server after its delay.
 	FailStep Step `json:"failStep,omitempty"`
 	// ClientCancelAfter is when the client (UI or CLI) cancels the run by hanging up. Zero means it never
@@ -87,15 +117,41 @@ type Knobs struct {
 func (k Knobs) WithOverrides(raw json.RawMessage) (Knobs, error) {
 	out := k
 	out.Delays = maps.Clone(k.Delays)
+	out.Propagation = maps.Clone(k.Propagation)
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return out, nil
+		return out, out.Validate()
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&out); err != nil {
 		return Knobs{}, fmt.Errorf("%w: %v", ErrInvalidKnobs, err)
 	}
+	if err := out.Validate(); err != nil {
+		return Knobs{}, err
+	}
 	return out, nil
+}
+
+// Validate reports knobs that name an unknown boundary, or a mode that boundary cannot show.
+func (k Knobs) Validate() error {
+	for b, m := range k.Propagation {
+		modes, ok := modesAt[b]
+		if !ok {
+			return fmt.Errorf("%w: unknown boundary %q", ErrInvalidKnobs, b)
+		}
+		if m != ModePropagate && !slices.Contains(modes, m) {
+			return fmt.Errorf("%w: mode %q is not available at boundary %q", ErrInvalidKnobs, m, b)
+		}
+	}
+	return nil
+}
+
+// ModeAt returns how the context crosses boundary b.
+func (k Knobs) ModeAt(b Boundary) Mode {
+	if m, ok := k.Propagation[b]; ok {
+		return m
+	}
+	return ModePropagate
 }
 
 // Outcome is how a run ends, as its client sees it.

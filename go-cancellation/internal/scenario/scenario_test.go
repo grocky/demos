@@ -213,3 +213,47 @@ func TestKnobsWithOverrides(t *testing.T) {
 		t.Errorf("WithOverrides mutated the preset's delays: %v", base.Delays)
 	}
 }
+
+func TestPropagationKnob(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		overrides string
+		boundary  scenario.Boundary
+		want      scenario.Mode
+		wantErr   error
+	}{
+		{name: "propagates by default", overrides: ``, boundary: scenario.BoundaryAppStore, want: scenario.ModePropagate},
+		{name: "drop between app and store", overrides: `{"propagation": {"app-store": "drop"}}`,
+			boundary: scenario.BoundaryAppStore, want: scenario.ModeDrop},
+		{name: "non-context API between store and driver", overrides: `{"propagation": {"store-driver": "no-ctx-api"}}`,
+			boundary: scenario.BoundaryStoreDriver, want: scenario.ModeNoCtxAPI},
+		{name: "other boundaries keep propagating", overrides: `{"propagation": {"app-store": "drop"}}`,
+			boundary: scenario.BoundaryStoreDriver, want: scenario.ModePropagate},
+		{name: "unknown boundary", overrides: `{"propagation": {"app-cache": "drop"}}`, wantErr: scenario.ErrInvalidKnobs},
+		{name: "unknown mode", overrides: `{"propagation": {"app-store": "ignore"}}`, wantErr: scenario.ErrInvalidKnobs},
+		{name: "mode that cannot happen at that boundary", overrides: `{"propagation": {"store-driver": "drop"}}`,
+			wantErr: scenario.ErrInvalidKnobs},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := scenario.Knobs{}.WithOverrides(json.RawMessage(tc.overrides))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("WithOverrides(%s) error = %v, want %v", tc.overrides, err, tc.wantErr)
+			}
+			if err == nil && got.ModeAt(tc.boundary) != tc.want {
+				t.Errorf("WithOverrides(%s).ModeAt(%s) = %q, want %q", tc.overrides, tc.boundary, got.ModeAt(tc.boundary), tc.want)
+			}
+		})
+	}
+}
+
+func TestCatalogKnobsAreValid(t *testing.T) {
+	t.Parallel()
+	for _, s := range scenario.Catalog() {
+		if err := s.Knobs.Validate(); err != nil {
+			t.Errorf("scenario %s: Validate() = %v", s.Name, err)
+		}
+	}
+}
