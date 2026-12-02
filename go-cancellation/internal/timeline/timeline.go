@@ -66,6 +66,19 @@ func WithRunID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, runIDKey{}, id)
 }
 
+// WithTagsOf returns dst carrying src's timeline tags: its run ID and detached marker. Nothing else of src
+// comes along, cancellation included. It exists so that the demo's deliberately wrong code, which hands work
+// a fresh context, can still show that work on the run's timeline; real code would lose those tags too.
+func WithTagsOf(dst, src context.Context) context.Context {
+	if id, ok := RunID(src); ok {
+		dst = WithRunID(dst, id)
+	}
+	if detached, _ := src.Value(detachedKey{}).(bool); detached {
+		dst = WithDetached(dst)
+	}
+	return dst
+}
+
 // RunID returns the run ID carried by ctx, if any.
 func RunID(ctx context.Context) (string, bool) {
 	id, ok := ctx.Value(runIDKey{}).(string)

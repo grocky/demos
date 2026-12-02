@@ -196,6 +196,26 @@ func TestDetachedWorkIsNeverOrphaned(t *testing.T) {
 	}
 }
 
+func TestTagsCarryARunsIdentityOntoAnUnrelatedContext(t *testing.T) {
+	t.Parallel()
+	hub := timeline.NewHub(10)
+	run := hub.StartRun("run-1")
+	ctx, cancel := context.WithCancel(timeline.WithDetached(timeline.WithRunID(t.Context(), "run-1")))
+	cancel()
+
+	// A fresh root shares nothing with ctx, cancellation included: only the timeline's tags are carried over.
+	other := timeline.WithTagsOf(context.WithoutCancel(t.Context()), ctx)
+	if other.Err() != nil {
+		t.Errorf("WithTagsOf() context is cancelled: %v, want ctx's cancellation left behind", other.Err())
+	}
+	hub.Emit(other, timeline.Event{Kind: timeline.KindStart})
+
+	got, _ := run.Since(0)
+	if len(got) != 1 || got[0].RunID != "run-1" || !got[0].Detached {
+		t.Errorf("events = %+v, want one event for run-1, marked detached", got)
+	}
+}
+
 func TestSinceSignalsWhenNewEventsArrive(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hub := timeline.NewHub(10)
