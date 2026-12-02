@@ -190,8 +190,12 @@ func runScenario(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			fmt.Fprintf(stdout, "\nrun failed: %s%s\n", l.Error, cause)
 		default:
 			r := l.Report
-			fmt.Fprintf(stdout, "\nreport for %s: %d orders, %d payments, %d recommendations\n",
+			fmt.Fprintf(stdout, "\nreport for %s: %d orders, %d payments, %d recommendations",
 				r.Customer.Name, len(r.Orders), len(r.Payments), len(r.Recommendations))
+			if len(r.Skipped) > 0 {
+				fmt.Fprintf(stdout, " (left out, timed out: %v)", r.Skipped)
+			}
+			fmt.Fprintln(stdout)
 		}
 	})
 	if ctx.Err() == nil {

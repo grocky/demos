@@ -184,7 +184,10 @@ function handleLine(line) {
   if (line.error) {
     $("result").textContent = `Failed: ${line.error}` + (line.cause ? ` (cause: ${line.cause})` : "");
   } else {
-    $("result").textContent = `Report for ${line.report.customer.name}.`;
+    const r = line.report;
+    const counts = `${r.orders.length} orders, ${r.payments.length} payments, ${(r.recommendations || []).length} recommendations`;
+    const skipped = r.skipped ? ` Left out, timed out: ${r.skipped.join(", ")}.` : "";
+    $("result").textContent = `Report for ${r.customer.name}: ${counts}.${skipped}`;
   }
 }
 
