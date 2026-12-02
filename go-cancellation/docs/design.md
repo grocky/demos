@@ -278,7 +278,7 @@ to the other.
 | `abandon-leak` | `ScoreMode=abandon-leaky`; same timing | Caller returns at 1s. At about 3.4s scoring finishes and "busy scorers" drops, but the goroutine blocks on send, and "scoring goroutines" **never comes back down**. Each run adds one more. | `abandon-uncancellable` (buffered channel) |
 | `cooperative-step` | `ScoreMode=cooperative`; same timing | Scoring stops within ~10ms of the cancel; nothing outlives the request. | (the fix) |
 | `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; notify delay 1s; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. The CLI and UI keep reading the timeline after the response and show the notification cancelled about 100ms later. | `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
-| `pool-exhaustion` | Load run: 20 concurrent `dropped-context` runs, each cancelled at 500ms, pool `MaxOpenConns=5`; one `happy-path` run every second alongside | The "why it matters in production" moment. Orphaned queries hold every connection, so healthy `happy-path` runs wait for a connection: their latency jumps from ~50ms to seconds. Pool stats show `WaitCount` and `WaitDuration` climbing. | Same load with `client-abort`: the pool frees in milliseconds and healthy latency stays flat |
+| `pool-exhaustion` | `canceldemo load`: one burst of 20 `dropped-context` runs started at once, all hanging up at 500ms, on a pool capped at 5 connections; a healthy probe (`happy-path` with every delay set to zero) once before the burst, then every second | The "why it matters in production" moment. Orphaned queries hold every connection, so the probe waits for one: measured live, its latency went from 20ms to 12–22s, and the pool recorded about 760s of waiting. Pool stats show `WaitCount` and `WaitDuration` climbing. | Same burst of `client-abort`: the pool frees within milliseconds and the probe stays at 13–29ms |
 
 ### Example: dropped context, end to end
 
@@ -337,7 +337,12 @@ checking a run.
 - `GET /api/runtime` reports goroutine count, busy scorers, scoring goroutines (started by the abandon modes
   and not yet exited), and `sql.DBStats` for each pool (`OpenConnections`,
   `InUse`, `WaitCount`, `WaitDuration`). The UI shows them as live gauges.
-- `canceldemo load` drives the concurrent runs for `pool-exhaustion` and prints healthy-run latency as it goes.
+- `canceldemo load` drives the concurrent runs for `pool-exhaustion` and prints healthy-run latency, with the
+  pool's state, in time order. The burst is a single one, not a steady stream: under a steady stream of runs
+  even correctly cancelled work keeps every connection busy, and the probe slows down either way. A single
+  burst separates the two cases cleanly: cancelled work frees the pool within milliseconds, orphaned work
+  holds it until its queries finish. It is not in the scenario catalog, because it is many runs rather than
+  one; the acceptance suite checks it in its own test.
 
 ### Keeping deliberately wrong code honest
 
@@ -466,9 +471,9 @@ canceldemo run        --scenario client-abort [--cancel-after 1.5s] [--timeout 1
                       [--shutdown-server-after 1s]
                       [--knob request-timeout=2s ...] [--server http://localhost:8080]
 canceldemo watch-db   [--server ...]          # live pg_stat_activity view
-canceldemo load       --scenario dropped-context --concurrency 20 [--cancel-after 500ms]
-                      [--healthy happy-path --healthy-every 1s] [--duration 30s]
-                      # concurrent runs plus a healthy probe; prints probe latency and pool stats
+canceldemo load       [--scenario dropped-context] [--concurrency 20] [--cancel-after 500ms]
+                      [--healthy happy-path] [--healthy-every 1s] [--duration 30s] [--server ...]
+                      # one burst of runs plus a healthy probe; prints probe latency and pool stats
 ```
 
 `run` builds its root context with `signal.NotifyContext`, so Ctrl-C is a real client cancellation. It prints
@@ -559,7 +564,7 @@ Core logic is test-driven (red, green, refactor), black-box where practical, tab
 | `report`, section 6 modes | Same fake `Store`, one table case per `Propagation` and `ScoreMode` value. Each asserts two times: when the caller got its answer, and when the underlying work actually stopped (the fake records both). Scoring uses a fake scorer that takes its work on the fake clock. `abandon-leaky` cannot run in a `synctest` bubble, which cannot end while one of its goroutines is blocked, and nothing outside the service can drain the channel it leaked. So that one test runs on the real clock with short timings, and shows the scoring goroutine still there after scoring ended. The leak lasts as long as the test binary, which documents it instead of hiding it. | no |
 | `web` | `httptest`: NDJSON streaming and flush; client disconnect cancels the handler ctx; `X-Request-Deadline` parsing (table: valid, past, malformed); request timeout maps to 504; shutdown refuses new runs and cancels in-flight runs after the grace period. | no (fake app) |
 | `store` | Integration tests against real Postgres: cancel during `pg_sleep` returns an error wrapping `context.Canceled` and the backend leaves `pg_stat_activity`; cancel mid-transaction leaves no rows; injected failure raises. Skipped unless `CANCELDEMO_TEST_DATABASE_URL` is set; `make test-integration` starts the DB and sets it. | yes |
-| End to end | The scenario catalog *is* the acceptance suite: every scenario runs through the real server and store, and its `Expectation` is asserted against the recorded timeline. For the section 6 scenarios that includes orphaned-event duration, whether the query outlived the client in `pg_stat_activity`, and goroutine count after the run. `pool-exhaustion` asserts that healthy-probe latency rises with `dropped-context` load and stays flat with `client-abort` load, with generous bounds to avoid flakiness. | yes |
+| End to end | The scenario catalog *is* the acceptance suite: every scenario runs through the real server and store, and its `Expectation` is asserted against the recorded timeline. For the section 6 scenarios that includes orphaned-event duration, whether the query outlived the client in `pg_stat_activity`, and goroutine count after the run. `TestPoolExhaustion` runs a smaller burst (6 runs, 1s queries, hanging up at 300ms) on a 5-connection pool, and asserts that the slowest probe after the burst takes 1s or more with `dropped-context` load and less with `client-abort` load. Measured: 1.7–2.7s against 15–28ms, so the bound has wide margins on both sides. | yes |
 
 **Not test-driven, and why:** the browser UI (`index.html`, `app.js`). It is presentation glue with no
 practical test seam in a no-build-step setup. Its logic is kept thin: it renders events the server already

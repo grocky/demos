@@ -1,6 +1,7 @@
 DATABASE_URL ?= postgres://demo:demo@localhost:54329/canceldemo?sslmode=disable
 SERVER       ?= http://localhost:8080
 SCENARIO     ?= happy-path
+LOAD         ?= dropped-context
 
 .DEFAULT_GOAL := help
 
@@ -41,3 +42,7 @@ serve: build ## Run the server with the UI on :8080
 .PHONY: demo
 demo: build ## Run SCENARIO from the CLI against SERVER
 	./bin/canceldemo run --server '$(SERVER)' --scenario '$(SCENARIO)'
+
+.PHONY: load
+load: build ## Burst LOAD runs (dropped-context or client-abort) at SERVER and time a healthy run alongside
+	./bin/canceldemo load --server '$(SERVER)' --scenario '$(LOAD)'
