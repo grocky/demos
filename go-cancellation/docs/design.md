@@ -264,8 +264,8 @@ to the other.
 
 | Scenario | Setup | What the audience sees | Paired fix |
 |---|---|---|---|
-| `dropped-context` | `Propagation[app-store]=drop`; orders delay 8s; client cancels at 1s | Client is told "cancelled" at 1s. The orders query stays in `pg_stat_activity` until 8s. Timeline shows DB events arriving after the run ended, flagged as orphaned work. | `client-abort` |
-| `non-context-api` | `Propagation[store-driver]=no-ctx-api`; same timing | Identical outcome to `dropped-context`, from code that *looks* correct. The excerpt shows a one-word diff: `Query` vs `QueryContext`. Mentions the `noctx` and `contextcheck` linters. | `client-abort` |
+| `dropped-context` | `Propagation[app-store]=drop`; orders delay 5s; client cancels at 1s | Client is told "cancelled" at 1s. The orders query stays in `pg_stat_activity` until 5s, holding a pool connection. Nothing failed, so the app then saves the report for nobody. Timeline flags all of it as orphaned work. The audit records the run as `ok`: with the context dropped, the server cannot tell its client left. | `client-abort` |
+| `non-context-api` | `Propagation[store-driver]=no-ctx-api`; same timing | Identical outcome to `dropped-context`, from code that *looks* correct: the store still calls `QueryContext(ctx, ...)`, but on a wrapper that calls `db.Query` (and `db.Begin` for the save). The excerpt shows the one-word diff. Mentions the `noctx` and `contextcheck` linters. | `client-abort` |
 | `severed-chain` | `Propagation[http-app]=new-root`; `RequestTimeout=2s`; fan-out delay 20s; client cancels at 1s | Neither the client cancel (1s) nor the request timeout (2s) reaches the app. Work stops only when the inner 30s timeout fires or the queries finish. | `severed-chain-fixed`: `WithTimeout(ctx, 30s)`, where the derived timeout can only shorten the parent's |
 | `uncancellable-step` | `ScoreMode=blocking`; scoring 6s; client cancels at 1s | Cancellation is **late, not lost**: the handler sits in `Score` until 6s, then step 4 sees the cancelled ctx and stops at once. One no-ctx call delays cancellation for the whole chain. | `cooperative-step` |
 | `abandon-uncancellable` | `ScoreMode=abandon`; same timing | The caller returns at 1s. The "busy scorers" gauge and goroutine count stay up until 6s, then drop. Responsive, but not free. | `cooperative-step` |
@@ -293,9 +293,10 @@ sequenceDiagram
     H->>H: r.Context() cancelled
     Note over A: blocked in Orders: nothing it holds is listening
     Note over D,PG: query keeps running, holding a pool connection
-    PG-->>D: rows (at 8s)
-    D-->>A: result (at 8s), event flagged orphaned
-    A->>A: next step sees cancelled ctx, stops
+    PG-->>D: rows (at 5s)
+    D-->>A: result (at 5s), event flagged orphaned
+    A->>D: SaveReport(context.Background(), ...)
+    Note over A,D: nothing failed, so the report is saved for nobody
     Note over C: never sees the result
 ```
 
@@ -310,6 +311,13 @@ sequenceDiagram
   timeout, and are waited for by their owner. With correct propagation a cancelled run has no orphaned events
   at all. The UI shades orphaned and detached events in different colours,
   and the run summary reads, for example, *"orphaned work: 7.0s across 1 query; 1 goroutine still running."*
+- The deliberately wrong code hands work `context.Background()`, which would also lose the run ID the
+  timeline files events under. It uses `timeline.WithTagsOf(context.Background(), ctx)` instead: only the
+  timeline's tags cross over, never cancellation, so the orphaned work stays visible. Real code loses those
+  tags too, along with trace IDs and request-scoped loggers.
+- Every query carries an SQL comment naming its step (`/* canceldemo:orders */ SELECT ...`), so a row in
+  `pg_stat_activity` says which step it belongs to. The acceptance suite uses that to check which steps'
+  queries are still running 300ms after the client hangs up (`OutliveClient`), the audit excepted.
 - `GET /api/runtime` reports goroutine count, busy scorers, and `sql.DBStats` for each pool (`OpenConnections`,
   `InUse`, `WaitCount`, `WaitDuration`). The UI shows them as live gauges.
 - `canceldemo load` drives the concurrent runs for `pool-exhaustion` and prints healthy-run latency as it goes.
