@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/report"
@@ -66,12 +67,15 @@ type Server struct {
 	activity ActivitySource
 	hub      *timeline.Hub
 	logger   *slog.Logger
+
+	mu       sync.Mutex
+	inFlight map[string]struct{} // IDs of runs being generated right now
 }
 
 // NewServer returns a Server that runs reports with gen, shows database activity from activity, and records
 // run timelines in hub.
 func NewServer(gen Generator, activity ActivitySource, hub *timeline.Hub, logger *slog.Logger) *Server {
-	return &Server{gen: gen, activity: activity, hub: hub, logger: logger}
+	return &Server{gen: gen, activity: activity, hub: hub, logger: logger, inFlight: make(map[string]struct{})}
 }
 
 // Handler returns the server's routes.
@@ -160,6 +164,14 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 
 	runID := rand.Text()
 	run := s.hub.StartRun(runID)
+	s.mu.Lock()
+	s.inFlight[runID] = struct{}{}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.inFlight, runID)
+		s.mu.Unlock()
+	}()
 	ctx := timeline.WithRunID(r.Context(), runID)
 	if limit := knobs.RequestTimeout.Std(); limit > 0 {
 		// The server's own deadline for the run. Every layer below sees it through ctx, and records this
@@ -196,6 +208,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		done <- outcome{rep, err}
 	}()
 
+	clientGone := r.Context().Done()
 	for {
 		changed := stream.writeNewEvents()
 		select {
@@ -207,7 +220,13 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 			stream.writeNewEvents()
 			stream.writeResult(ctx, out.report, out.err)
 			return
-		case <-r.Context().Done():
+		case <-clientGone:
+			if errors.Is(context.Cause(r.Context()), ErrServerShutdown) {
+				// The server cancelled this request, not the client: the client is still listening. The run
+				// sees the cancellation through ctx; keep streaming and tell the client how it ended.
+				clientGone = nil
+				continue
+			}
 			s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindCancelled,
 				Err: ctx.Err().Error(), Message: "client closed the connection"})
 			run.End()

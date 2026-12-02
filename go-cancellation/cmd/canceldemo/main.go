@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -85,6 +86,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", "localhost:8080", "address to listen on")
 	dbURL := fs.String("db-url", envOr("CANCELDEMO_DATABASE_URL", defaultDatabaseURL), "Postgres URL")
+	drain := fs.Duration("drain-timeout", 5*time.Second, "on shutdown, how long runs in flight may finish before they are cancelled")
+	allowShutdown := fs.Bool("allow-shutdown", false, "accept POST /api/admin/shutdown from this machine, to shut down from the UI or CLI")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -97,29 +100,16 @@ func serve(ctx context.Context, args []string, stderr io.Writer) error {
 	}
 	defer st.Close()
 
-	srv := &http.Server{
-		Addr:              *addr,
-		Handler:           web.NewServer(report.NewService(st, hub), st, hub, logger).Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	logger.Info("serving", "url", "http://"+*addr)
-
-	select {
-	case err := <-errc:
-		return err
-	case <-ctx.Done():
-	}
-	logger.Info("shutting down")
-	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutting down: %w", err)
-	}
-	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+	l, err := net.Listen("tcp", *addr)
+	if err != nil {
 		return err
 	}
+	logger.Info("serving", "url", "http://"+l.Addr().String(), "allow_shutdown", *allowShutdown)
+	ws := web.NewServer(report.NewService(st, hub), st, hub, logger)
+	if err := ws.Serve(ctx, l, web.ServeOptions{DrainTimeout: *drain, AllowShutdown: *allowShutdown}); err != nil {
+		return err
+	}
+	logger.Info("shut down")
 	return nil
 }
 
