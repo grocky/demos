@@ -192,7 +192,18 @@ type Scenario struct {
     Code        CodeExcerpt // the few lines that matter, shown in the UI and CLI (bad and fixed, for section 6)
     PairedWith  string      // the anti-pattern's fix, or the fix's anti-pattern, for side-by-side runs
 }
+
+type CodeExcerpt struct {
+    File  string // relative to the module root
+    Lines string // quoted from File; "// ..." marks lines left out
+}
 ```
+
+The excerpts quote the demo's own code rather than paraphrase it, and a test keeps them honest: every line of
+an excerpt must still appear, in order, in the file it names. A refactor that changes a quoted line fails the
+test until the excerpt is updated. Every scenario with a `PairedWith` has an excerpt, so both sides of a
+comparison show their code. (`Type` is not implemented: the descriptions say which cancellation type a
+scenario shows.)
 
 | Scenario | Cancellation type(s) | Setup | Expected outcome |
 |---|---|---|---|
@@ -277,7 +288,7 @@ to the other.
 | `abandon-uncancellable` | `ScoreMode=abandon`; same timing | The caller returns at 1s. The "busy scorers" and "scoring goroutines" gauges stay up until about 3.4s, when scoring finishes for nobody (an orphaned `done`), then drop. Responsive, but not free. | `cooperative-step` |
 | `abandon-leak` | `ScoreMode=abandon-leaky`; same timing | Caller returns at 1s. At about 3.4s scoring finishes and "busy scorers" drops, but the goroutine blocks on send, and "scoring goroutines" **never comes back down**. Each run adds one more. | `abandon-uncancellable` (buffered channel) |
 | `cooperative-step` | `ScoreMode=cooperative`; same timing | Scoring stops within ~10ms of the cancel; nothing outlives the request. | (the fix) |
-| `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; notify delay 1s; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. The CLI and UI keep reading the timeline after the response and show the notification cancelled about 100ms later. | `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
+| `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; notify delay 1s; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. The CLI and UI keep reading the timeline after the response and show the notification cancelled about 100ms later. | `happy-path`, whose notification uses the `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
 | `pool-exhaustion` | `canceldemo load`: one burst of 20 `dropped-context` runs started at once, all hanging up at 500ms, on a pool capped at 5 connections; a healthy probe (`happy-path` with every delay set to zero) once before the burst, then every second | The "why it matters in production" moment. Orphaned queries hold every connection, so the probe waits for one: measured live, its latency went from 20ms to 12–22s, and the pool recorded about 760s of waiting. Pool stats show `WaitCount` and `WaitDuration` climbing. | Same burst of `client-abort`: the pool frees within milliseconds and the probe stays at 13–29ms |
 
 ### Example: dropped context, end to end
@@ -466,7 +477,8 @@ accepts requests from a loopback address.
 ```text
 canceldemo serve      [--addr localhost:8080] [--db-url ...] [--drain-timeout 5s] [--max-open-conns 5]
                       [--allow-shutdown]
-canceldemo scenarios                          # list the catalog
+canceldemo scenarios  [NAME]                  # list the catalog, or show one scenario with its code
+                                              # next to its pair's
 canceldemo run        --scenario client-abort [--cancel-after 1.5s] [--timeout 1s] [--propagate-deadline]
                       [--shutdown-server-after 1s]
                       [--knob request-timeout=2s ...] [--server http://localhost:8080]
@@ -488,12 +500,16 @@ A single page:
 - **Scenario picker** with description and expected outcome, plus editable knobs.
 - **Start** and **Cancel** buttons. Cancel calls `abort()` on the `AbortController` passed to `fetch`.
 - **Timeline swimlanes**, one lane per layer (client, http, app, db), with events placed on a shared time axis
-  and cancellation events marked with their cause.
+  and cancellation events marked with their cause. As built, the timeline is a table, one row per event in
+  time order, with its layer, step and cause; swimlanes are not built.
 - **DB activity panel** and **runtime gauges** (goroutines, busy scorers, pool in-use and wait count), polled,
   so the audience watches queries and goroutines vanish, or not.
 - **Orphaned work** shaded in the timeline, with a one-line summary per run.
-- **Code excerpt** for the selected scenario: the few lines that matter, bad and fixed side by side.
-- **Pin and compare**: pin a finished timeline, run its `PairedWith` scenario, and see both on the same axis.
+- **Code excerpt** for the selected scenario: the few lines that matter, bad and fixed side by side. Shown
+  above the timeline, with the paired scenario's excerpt next to it.
+- **Pin and compare**: pin a finished timeline, run its `PairedWith` scenario, and see both side by side.
+  Pinning copies the timeline into a second table beside the live one, with a button that selects and starts
+  the pair. Each table counts milliseconds from its own run's start, so rows read across at the same times.
 
 ## 9. Package layout
 
@@ -557,7 +573,7 @@ Core logic is test-driven (red, green, refactor), black-box where practical, tab
 
 | Layer | Test approach | Needs Postgres |
 |---|---|---|
-| `scenario` | Table tests: catalog is valid, knob JSON round-trips, overrides merge onto presets. | no |
+| `scenario` | Table tests: catalog is valid, knob JSON round-trips, overrides merge onto presets, pairs are as intended, and every code excerpt still matches the source it quotes. | no |
 | `timeline` | Hub records and replays events in order; concurrent emitters (`-race`); bounded history. | no |
 | `report` | Hand-written fake `Store` that blocks on `ctx.Done()` or a delay. One table case per cancellation type: asserts returned error, `context.Cause`, which steps were cancelled, that `AfterFunc` cleanup ran once, that audit is written after cancel. Uses `testing/synctest` so timeouts run on a fake clock and tests stay fast and deterministic. | no |
 | `scoring` | `ScoreContext` stops within one chunk of cancel and returns `ctx.Err()`; `Score` and `ScoreContext` produce the same result when not cancelled. | no |
