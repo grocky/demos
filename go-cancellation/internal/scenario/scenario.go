@@ -228,6 +228,8 @@ type Expectation struct {
 	// CleanedUp says whether the cleanup registered with context.AfterFunc runs. It runs exactly once when
 	// the run is cancelled, and never otherwise.
 	CleanedUp bool `json:"cleanedUp,omitempty"`
+	// LeaksGoroutine says whether the run leaves a goroutine behind that never exits.
+	LeaksGoroutine bool `json:"leaksGoroutine,omitempty"`
 	// Notified says whether the customer is told their report is ready, by work the app starts in the
 	// background once it has saved the report.
 	Notified bool `json:"notified,omitempty"`
@@ -248,8 +250,9 @@ type Scenario struct {
 }
 
 var (
-	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepScore, StepSaveReport, StepNotify}
-	fanOutSteps = []Step{StepOrders, StepPayments, StepRecommendations}
+	allSteps      = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepScore, StepSaveReport, StepNotify}
+	fanOutSteps   = []Step{StepOrders, StepPayments, StepRecommendations}
+	fanOutAndLoad = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations}
 	// beforeSaving is every step up to saving the report: reading, then scoring.
 	beforeSaving = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepScore}
 )
@@ -501,6 +504,104 @@ func Catalog() []Scenario {
 				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepScore, StepSaveReport},
 				Cancelled: []Step{StepNotify},
 				Saved:     true,
+			},
+		},
+		{
+			Name: "uncancellable-step",
+			Description: "Scoring calls a library with no context, and waits for it: 3s of CPU. The client hangs " +
+				"up at 1s, but the handler is stuck in Score until it returns at about 3.4s. Only then does the " +
+				"next step see the cancelled context and stop at once. Cancellation is late, not lost: one call " +
+				"without a context delays it for the whole chain.",
+			Knobs: Knobs{
+				ScoreMode: ScoreBlocking,
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(100 * time.Millisecond),
+					StepOrders:          Duration(200 * time.Millisecond),
+					StepPayments:        Duration(150 * time.Millisecond),
+					StepRecommendations: Duration(250 * time.Millisecond),
+					StepScore:           Duration(3 * time.Second),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      beforeSaving,
+				Cancelled: []Step{StepSaveReport},
+				CleanedUp: true,
+				Orphaned:  true,
+			},
+		},
+		{
+			Name: "abandon-uncancellable",
+			Description: "The best you can do with a call you cannot cancel: run it in a goroutine and stop " +
+				"waiting when the context is done. The handler returns at 1s, but scoring is not stopped: the " +
+				"busy-scorers gauge stays up until it finishes, for nobody, at about 3.4s. The goroutine then " +
+				"hands its result to a buffered channel and exits. Responsive, but not free.",
+			Knobs: Knobs{
+				ScoreMode: ScoreAbandon,
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(100 * time.Millisecond),
+					StepOrders:          Duration(200 * time.Millisecond),
+					StepPayments:        Duration(150 * time.Millisecond),
+					StepRecommendations: Duration(250 * time.Millisecond),
+					StepScore:           Duration(3 * time.Second),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      beforeSaving, // scoring finishes, after the caller stopped waiting
+				Cancelled: []Step{StepScore},
+				CleanedUp: true,
+				Orphaned:  true,
+			},
+		},
+		{
+			Name: "abandon-leak",
+			Description: "abandon-uncancellable with an unbuffered result channel. When scoring finishes, nobody " +
+				"is left to receive its result, so the goroutine blocks on the send forever: the scoring " +
+				"goroutines gauge never comes back down, and each run adds one more.",
+			Knobs: Knobs{
+				ScoreMode: ScoreAbandonLeaky,
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(100 * time.Millisecond),
+					StepOrders:          Duration(200 * time.Millisecond),
+					StepPayments:        Duration(150 * time.Millisecond),
+					StepRecommendations: Duration(250 * time.Millisecond),
+					StepScore:           Duration(3 * time.Second),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:        OutcomeClientCancelled,
+				Done:           beforeSaving,
+				Cancelled:      []Step{StepScore},
+				CleanedUp:      true,
+				Orphaned:       true,
+				LeaksGoroutine: true,
+			},
+		},
+		{
+			Name: "cooperative-step",
+			Description: "The fix, when you own the code: the same scoring written to check its context between " +
+				"10ms chunks of work. It stops within a chunk of the client hanging up at 1s, and nothing " +
+				"outlives the request.",
+			Knobs: Knobs{
+				ScoreMode: ScoreCooperative,
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(100 * time.Millisecond),
+					StepOrders:          Duration(200 * time.Millisecond),
+					StepPayments:        Duration(150 * time.Millisecond),
+					StepRecommendations: Duration(250 * time.Millisecond),
+					StepScore:           Duration(3 * time.Second),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      fanOutAndLoad,
+				Cancelled: []Step{StepScore},
+				CleanedUp: true,
 			},
 		},
 		{

@@ -76,6 +76,8 @@ func TestScenarios(t *testing.T) {
 			waitForFinish(t, hub, runID)
 			// Background work the run started may still be going: its owner waits for it.
 			svc.Wait()
+			// Scoring the run stopped waiting for may also still be going.
+			checkScoringLeftBehind(t, sc.Expect, svc)
 			events, _ := mustRun(t, hub, runID).Since(0)
 
 			checkOutcome(t, sc.Expect, result, hungUp)
@@ -362,6 +364,31 @@ func checkNotified(t *testing.T, want scenario.Expectation, st *store.Store, run
 	}
 	if want.Notified != (sent == 1) {
 		t.Errorf("run %s sent %d notifications, want notified: %v", runID, sent, want.Notified)
+	}
+}
+
+// checkScoringLeftBehind waits for any scoring the run left running to end, then checks that its goroutine
+// exited, or for a leaking scenario, that it never does.
+func checkScoringLeftBehind(t *testing.T, want scenario.Expectation, svc *report.Service) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for svc.Scoring().Busy > 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if busy := svc.Scoring().Busy; busy > 0 {
+		t.Fatalf("%d scorings still busy 10s after the run, want them over", busy)
+	}
+	// A goroutine that can exit does so as soon as its scoring ends; give it a moment.
+	deadline = time.Now().Add(500 * time.Millisecond)
+	for svc.Scoring().Goroutines > 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	wantLeft := 0
+	if want.LeaksGoroutine {
+		wantLeft = 1
+	}
+	if got := svc.Scoring().Goroutines; got != wantLeft {
+		t.Errorf("scoring goroutines left once scoring is over = %d, want %d", got, wantLeft)
 	}
 }
 
