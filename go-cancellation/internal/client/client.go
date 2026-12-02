@@ -88,8 +88,9 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 }
 
 // DeadlineMargin is how much earlier than its own deadline the client asks the server to stop, so the
-// server's answer has time to travel back before the client gives up.
-const DeadlineMargin = 250 * time.Millisecond
+// server's answer has time to travel back before the client gives up. It must cover how long the server
+// takes to stop once its deadline fires: about 100ms for a Postgres cancel request alone.
+const DeadlineMargin = 500 * time.Millisecond
 
 // RunOptions shape how a client starts a run.
 type RunOptions struct {

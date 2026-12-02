@@ -34,7 +34,7 @@ function showDescription() {
 const DEADLINE_HEADER = "X-Request-Deadline";
 // How much earlier than its own deadline the client asks the server to stop, so the answer can travel back.
 // Matches the CLI's client.DeadlineMargin.
-const DEADLINE_MARGIN_MS = 250;
+const DEADLINE_MARGIN_MS = 500;
 
 // parseDuration understands the Go duration strings the server uses for knobs ("1.5s", "250ms", "1m30s").
 function parseDuration(s) {

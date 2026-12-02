@@ -281,7 +281,7 @@ func Catalog() []Scenario {
 		},
 		{
 			Name: "deadline-propagated",
-			Description: "The same 1s client timeout, sent to the server in X-Request-Deadline (250ms early, so " +
+			Description: "The same 1s client timeout, sent to the server in X-Request-Deadline (500ms early, so " +
 				"the answer can travel back). The server's context now carries the client's deadline: it " +
 				"stops the queries itself, every layer records the client deadline as the cause, and the " +
 				"client gets a proper answer instead of hanging up.",
