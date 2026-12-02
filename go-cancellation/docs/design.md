@@ -238,9 +238,14 @@ flag check, so the audience sees the actual mistake.
 |---|---|---|
 | `propagate` | passes `ctx` through | Correct. The default. |
 | `drop` | `context.Background()` or `context.TODO()` | The function had no ctx when written; ctx was added to the API later but not threaded through. |
-| `new-root` | `context.WithTimeout(context.Background(), 30*time.Second)` | Someone "adds a timeout" and severs the chain: the deadline works, the caller's cancel never arrives. |
+| `new-root` | `context.WithTimeout(context.Background(), 5*time.Second)` | Someone "adds a timeout" and severs the chain: the deadline works, the caller's cancel never arrives. Only valid on `http-app`. |
+| `derived-timeout` | `context.WithTimeout(ctx, 5*time.Second)` | The fix for `new-root`, as a mode so the pair differ in one knob: a derived timeout can only shorten the caller's. Only valid on `http-app`. |
 | `no-ctx-api` | `db.Query` / `db.Exec` instead of `QueryContext` / `ExecContext` | Older APIs that still compile and look fine. `go vet` does not flag them. |
 | `request-ctx` | passes `r.Context()` into a goroutine that outlives the request | The reverse mistake: propagating a context that *should* be cut. Only valid on `app-background`. |
+
+Each boundary accepts only the modes it can show (`drop` on `app-store`, `no-ctx-api` on `store-driver`,
+`new-root` and `derived-timeout` on `http-app`, `request-ctx` on `app-background`); anything else is rejected
+when the knobs are validated. The deliberately wrong code lives only in `unpropagated.go` files.
 
 ### Calling work that has no context
 
@@ -266,12 +271,12 @@ to the other.
 |---|---|---|---|
 | `dropped-context` | `Propagation[app-store]=drop`; orders delay 5s; client cancels at 1s | Client is told "cancelled" at 1s. The orders query stays in `pg_stat_activity` until 5s, holding a pool connection. Nothing failed, so the app then saves the report for nobody. Timeline flags all of it as orphaned work. The audit records the run as `ok`: with the context dropped, the server cannot tell its client left. | `client-abort` |
 | `non-context-api` | `Propagation[store-driver]=no-ctx-api`; same timing | Identical outcome to `dropped-context`, from code that *looks* correct: the store still calls `QueryContext(ctx, ...)`, but on a wrapper that calls `db.Query` (and `db.Begin` for the save). The excerpt shows the one-word diff. Mentions the `noctx` and `contextcheck` linters. | `client-abort` |
-| `severed-chain` | `Propagation[http-app]=new-root`; `RequestTimeout=2s`; fan-out delay 20s; client cancels at 1s | Neither the client cancel (1s) nor the request timeout (2s) reaches the app. Work stops only when the inner 30s timeout fires or the queries finish. | `severed-chain-fixed`: `WithTimeout(ctx, 30s)`, where the derived timeout can only shorten the parent's |
+| `severed-chain` | `Propagation[http-app]=new-root`; `RequestTimeout=2s`; fan-out delay 10s; client cancels at 1s | Neither the client cancel (1s) nor the request timeout (2s) reaches the app. The fan-out queries are still in `pg_stat_activity` after the hang-up, and stop only when the inner 5s timeout fires. The inner timeout is shorter than the queries so the run ends in seconds rather than tens of seconds. | `severed-chain-fixed`: `Propagation[http-app]=derived-timeout`, `WithTimeout(ctx, 5s)`; the hang-up at 1s reaches every query |
 | `uncancellable-step` | `ScoreMode=blocking`; scoring 6s; client cancels at 1s | Cancellation is **late, not lost**: the handler sits in `Score` until 6s, then step 4 sees the cancelled ctx and stops at once. One no-ctx call delays cancellation for the whole chain. | `cooperative-step` |
 | `abandon-uncancellable` | `ScoreMode=abandon`; same timing | The caller returns at 1s. The "busy scorers" gauge and goroutine count stay up until 6s, then drop. Responsive, but not free. | `cooperative-step` |
 | `abandon-leak` | `ScoreMode=abandon-leaky`; same timing | Caller returns at 1s. At 6s scoring finishes, the goroutine blocks on send, and the goroutine count **never comes back down**. Each run adds one more. | `abandon-uncancellable` (buffered channel) |
 | `cooperative-step` | `ScoreMode=cooperative`; same timing | Scoring stops within ~10ms of the cancel; nothing outlives the request. | (the fix) |
-| `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. | `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
+| `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; notify delay 1s; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. The CLI and UI keep reading the timeline after the response and show the notification cancelled about 100ms later. | `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
 | `pool-exhaustion` | Load run: 20 concurrent `dropped-context` runs, each cancelled at 500ms, pool `MaxOpenConns=5`; one `happy-path` run every second alongside | The "why it matters in production" moment. Orphaned queries hold every connection, so healthy `happy-path` runs wait for a connection: their latency jumps from ~50ms to seconds. Pool stats show `WaitCount` and `WaitDuration` climbing. | Same load with `client-abort`: the pool frees in milliseconds and healthy latency stays flat |
 
 ### Example: dropped context, end to end
@@ -299,6 +304,16 @@ sequenceDiagram
     Note over A,D: nothing failed, so the report is saved for nobody
     Note over C: never sees the result
 ```
+
+### Background work and the end of a run
+
+A run has two `finished` events. The `http` layer's ends the request: all the work the request waits for has
+stopped. Once a report is saved, the service starts the customer notification in a goroutine it owns, under
+`WithTimeout(WithoutCancel(ctx), 5s)`, and answers without waiting for it. That work records its start before
+`Generate` returns, so the response stream always shows it under way, then reports after the response and
+ends with an `app` layer `finished` event ("background work finished"). `Service.Wait` waits for it: `serve`
+calls it after `Serve` returns, before the database pool closes, and the acceptance suite calls it before
+checking a run.
 
 ### Making orphaned work visible
 
@@ -343,7 +358,7 @@ type Event struct {
     Elapsed time.Duration // since run start
     Layer   Layer         // client, http, app, db
     Step    Step          // load-customer, orders, payments, ...
-    Kind    Kind          // start, done, cancelled, error, info, finished (always last: all work stopped)
+    Kind    Kind          // start, done, cancelled, error, info, finished (see below)
     Err     string        // ctx.Err() or the step error
     Cause   string        // context.Cause(ctx), when different from Err
     Orphaned bool         // emitted after the run ended for the caller (section 6)
@@ -455,7 +470,9 @@ canceldemo load       --scenario dropped-context --concurrency 20 [--cancel-afte
 ```
 
 `run` builds its root context with `signal.NotifyContext`, so Ctrl-C is a real client cancellation. It prints
-the timeline as a live table, coloured by layer, then the final cause.
+the timeline as a live table, coloured by layer, then the final cause. If the stream showed detached work
+still under way when the run answered (the notification), `run` polls `GET /api/runs/{id}/events` until the
+background work finishes and prints what it did after the response. The UI does the same.
 
 ### UI
 
