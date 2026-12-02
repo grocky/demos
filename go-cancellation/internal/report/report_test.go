@@ -93,14 +93,24 @@ func TestGenerate(t *testing.T) {
 		}
 	}
 
+	errRequestTimeout := errors.New("request timed out")
+	timedOut := func(elapsed time.Duration, step scenario.Step, cause string) timeline.Event {
+		e := ev(elapsed, step, timeline.KindCancelled)
+		e.Err, e.Cause = "context deadline exceeded", cause
+		return e
+	}
+
 	tests := []struct {
-		name        string
-		store       fakeStore
-		delays      map[scenario.Step]scenario.Duration
-		cancelAfter time.Duration // 0 = never cancel
-		wantReport  report.Report
-		wantErr     error
-		wantEvents  []timeline.Event
+		name          string
+		store         fakeStore
+		delays        map[scenario.Step]scenario.Duration
+		queryTimeout  time.Duration // per step; 0 = none
+		cancelAfter   time.Duration // caller cancels; 0 = never
+		callerTimeout time.Duration // caller's own deadline, with cause errRequestTimeout; 0 = none
+		wantReport    report.Report
+		wantErr       error
+		wantNotErr    error
+		wantEvents    []timeline.Event
 	}{
 		{
 			name:   "loads the customer, then gathers the rest in parallel",
@@ -155,6 +165,61 @@ func TestGenerate(t *testing.T) {
 				cancelled(ms(1500), scenario.StepRecommendations, "client went away"),
 			},
 		},
+		{
+			name:         "an optional query that times out is left out, and the rest of the report is kept",
+			delays:       delays(100, 200, 150, 3000),
+			queryTimeout: ms(500),
+			wantReport: report.Report{
+				Customer: ada, Orders: orders, Payments: payments,
+				Skipped: []scenario.Step{scenario.StepRecommendations},
+			},
+			wantEvents: []timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(100), scenario.StepOrders, timeline.KindStart),
+				ev(ms(100), scenario.StepPayments, timeline.KindStart),
+				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				ev(ms(250), scenario.StepPayments, timeline.KindDone),
+				ev(ms(300), scenario.StepOrders, timeline.KindDone),
+				timedOut(ms(600), scenario.StepRecommendations, "query timeout: recommendations took longer than 500ms"),
+				{Elapsed: ms(600), Layer: timeline.LayerApp, Step: string(scenario.StepRecommendations), Kind: timeline.KindInfo,
+					Message: "optional: continuing without it"},
+			},
+		},
+		{
+			name:         "a required query that times out fails the run with the query timeout as the cause",
+			delays:       delays(100, 3000, 150, 200),
+			queryTimeout: ms(500),
+			wantErr:      report.ErrQueryTimeout,
+			wantEvents: []timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(100), scenario.StepOrders, timeline.KindStart),
+				ev(ms(100), scenario.StepPayments, timeline.KindStart),
+				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				ev(ms(250), scenario.StepPayments, timeline.KindDone),
+				ev(ms(300), scenario.StepRecommendations, timeline.KindDone),
+				timedOut(ms(600), scenario.StepOrders, "query timeout: orders took longer than 500ms"),
+			},
+		},
+		{
+			name:          "the caller's deadline firing first is not mistaken for a query timeout",
+			delays:        delays(100, 3000, 3000, 3000),
+			queryTimeout:  ms(5000),
+			callerTimeout: ms(1000),
+			wantErr:       context.DeadlineExceeded,
+			wantNotErr:    report.ErrQueryTimeout,
+			wantEvents: []timeline.Event{
+				ev(0, scenario.StepLoadCustomer, timeline.KindStart),
+				ev(ms(100), scenario.StepLoadCustomer, timeline.KindDone),
+				ev(ms(100), scenario.StepOrders, timeline.KindStart),
+				ev(ms(100), scenario.StepPayments, timeline.KindStart),
+				ev(ms(100), scenario.StepRecommendations, timeline.KindStart),
+				timedOut(ms(1000), scenario.StepOrders, "request timed out"),
+				timedOut(ms(1000), scenario.StepPayments, "request timed out"),
+				timedOut(ms(1000), scenario.StepRecommendations, "request timed out"),
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -166,12 +231,23 @@ func TestGenerate(t *testing.T) {
 				if tc.cancelAfter > 0 {
 					time.AfterFunc(tc.cancelAfter, func() { cancel(errClientGone) })
 				}
+				if tc.callerTimeout > 0 {
+					var cancelTimeout context.CancelFunc
+					ctx, cancelTimeout = context.WithTimeoutCause(ctx, tc.callerTimeout, errRequestTimeout)
+					defer cancelTimeout()
+				}
 
 				svc := report.NewService(tc.store, hub)
-				got, err := svc.Generate(ctx, report.Request{CustomerID: 1, Knobs: scenario.Knobs{Delays: tc.delays}})
+				got, err := svc.Generate(ctx, report.Request{CustomerID: 1, Knobs: scenario.Knobs{
+					Delays:       tc.delays,
+					QueryTimeout: scenario.Duration(tc.queryTimeout),
+				}})
 
 				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("Generate() error = %v, want %v", err, tc.wantErr)
+				}
+				if tc.wantNotErr != nil && errors.Is(err, tc.wantNotErr) {
+					t.Errorf("Generate() error = %v, want it not to be %v", err, tc.wantNotErr)
 				}
 				if !reflect.DeepEqual(got, tc.wantReport) {
 					t.Errorf("Generate() = %+v, want %+v", got, tc.wantReport)
@@ -205,7 +281,7 @@ func assertEvents(t *testing.T, run *timeline.Run, want []timeline.Event) {
 func format(events []timeline.Event) string {
 	var s string
 	for _, e := range events {
-		s += "  " + e.Elapsed.String() + " " + e.Step + " " + string(e.Kind) + " " + e.Err + " " + e.Cause + "\n"
+		s += "  " + e.Elapsed.String() + " " + e.Step + " " + string(e.Kind) + " " + e.Err + " " + e.Cause + " " + e.Message + "\n"
 	}
 	return s
 }

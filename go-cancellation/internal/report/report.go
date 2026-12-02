@@ -4,6 +4,7 @@ package report
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -12,6 +13,9 @@ import (
 	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/timeline"
 )
+
+// ErrQueryTimeout is the cause recorded when a single step of a report runs out of its own time.
+var ErrQueryTimeout = errors.New("query timeout")
 
 // Customer is the subject of a report.
 type Customer struct {
@@ -44,6 +48,8 @@ type Report struct {
 	Orders          []Order   `json:"orders"`
 	Payments        []Payment `json:"payments"`
 	Recommendations []Product `json:"recommendations"`
+	// Skipped lists optional steps left out because they timed out.
+	Skipped []scenario.Step `json:"skipped,omitempty"`
 }
 
 // Query carries the fault injection for a single store call. It is an explicit argument, not a context
@@ -107,9 +113,18 @@ func (s *Service) Generate(ctx context.Context, req Request) (Report, error) {
 		return err
 	})
 	g.Go(func() (err error) {
-		rep.Recommendations, err = runStep(gctx, s, scenario.StepRecommendations, req.Knobs, func(ctx context.Context, q Query) ([]Product, error) {
+		step := scenario.StepRecommendations
+		rep.Recommendations, err = runStep(gctx, s, step, req.Knobs, func(ctx context.Context, q Query) ([]Product, error) {
 			return s.store.Recommendations(ctx, id, q)
 		})
+		// Recommendations are nice to have. If only this query ran out of time (the run itself is still
+		// live), leave them out rather than failing the report and cancelling the other queries.
+		if errors.Is(err, ErrQueryTimeout) && gctx.Err() == nil {
+			s.hub.Emit(gctx, timeline.Event{Layer: timeline.LayerApp, Step: string(step), Kind: timeline.KindInfo,
+				Message: "optional: continuing without it"})
+			rep.Skipped = append(rep.Skipped, step)
+			return nil
+		}
 		return err
 	})
 	if err := g.Wait(); err != nil {
@@ -118,10 +133,27 @@ func (s *Service) Generate(ctx context.Context, req Request) (Report, error) {
 	return rep, nil
 }
 
-// runStep runs one step of a report, recording when it starts and how it ends.
+// runStep runs one step of a report, recording when it starts and how it ends. With a query timeout, the
+// step gets its own deadline: a child of ctx, so it can end this step early but never the caller's work.
+// An error caused by that deadline wraps ErrQueryTimeout, so callers can tell it from the run being
+// cancelled.
 func runStep[T any](ctx context.Context, s *Service, step scenario.Step, knobs scenario.Knobs, call func(context.Context, Query) (T, error)) (T, error) {
 	s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerApp, Step: string(step), Kind: timeline.KindStart})
-	v, err := call(ctx, Query{Delay: knobs.Delays[step].Std()})
-	s.hub.EmitOutcome(ctx, timeline.LayerApp, string(step), err)
+
+	stepCtx := ctx
+	if timeout := knobs.QueryTimeout.Std(); timeout > 0 {
+		var cancel context.CancelFunc
+		stepCtx, cancel = context.WithTimeoutCause(ctx, timeout,
+			fmt.Errorf("%w: %s took longer than %s", ErrQueryTimeout, step, timeout))
+		defer cancel()
+	}
+
+	v, err := call(stepCtx, Query{Delay: knobs.Delays[step].Std()})
+	s.hub.EmitOutcome(stepCtx, timeline.LayerApp, string(step), err)
+	// If the parent ran out first, the child reports the parent's cause, so this only matches the step's
+	// own deadline.
+	if cause := context.Cause(stepCtx); err != nil && errors.Is(cause, ErrQueryTimeout) {
+		err = fmt.Errorf("%w: %w", cause, err)
+	}
 	return v, err
 }
