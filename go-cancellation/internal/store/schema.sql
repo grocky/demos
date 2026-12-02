@@ -65,3 +65,19 @@ INSERT INTO recommendations (customer_id, product_id) VALUES
     (1, 302),
     (2, 303),
     (3, 304);
+
+-- Saved reports. A report is a header plus one line per order, payment and recommendation, written in one
+-- transaction, so a run that is cancelled while saving leaves neither.
+CREATE TABLE reports (
+    id          BIGSERIAL PRIMARY KEY,
+    run_id      TEXT NOT NULL UNIQUE,
+    customer_id BIGINT NOT NULL REFERENCES customers (id),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE report_lines (
+    report_id BIGINT NOT NULL REFERENCES reports (id) ON DELETE CASCADE,
+    section   TEXT NOT NULL CHECK (section IN ('order', 'payment', 'recommendation')),
+    item_id   BIGINT NOT NULL,
+    PRIMARY KEY (report_id, section, item_id)
+);

@@ -75,7 +75,7 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) LoadCustomer(ctx context.Context, id int64, q report.Query) (c report.Customer, err error) {
 	defer s.observe(ctx, scenario.StepLoadCustomer)(&err)
 	if q.Fail {
-		return report.Customer{}, s.fail(ctx, scenario.StepLoadCustomer, q)
+		return report.Customer{}, s.fail(ctx, s.db, scenario.StepLoadCustomer, q)
 	}
 
 	row := s.db.QueryRowContext(ctx,
@@ -94,7 +94,7 @@ func (s *Store) LoadCustomer(ctx context.Context, id int64, q report.Query) (c r
 func (s *Store) Orders(ctx context.Context, customerID int64, q report.Query) (_ []report.Order, err error) {
 	defer s.observe(ctx, scenario.StepOrders)(&err)
 	if q.Fail {
-		return nil, s.fail(ctx, scenario.StepOrders, q)
+		return nil, s.fail(ctx, s.db, scenario.StepOrders, q)
 	}
 	return queryAll(ctx, s.db,
 		`SELECT o.id, o.total_cents FROM pg_sleep($2) CROSS JOIN orders o WHERE o.customer_id = $1 ORDER BY o.id`,
@@ -106,7 +106,7 @@ func (s *Store) Orders(ctx context.Context, customerID int64, q report.Query) (_
 func (s *Store) Payments(ctx context.Context, customerID int64, q report.Query) (_ []report.Payment, err error) {
 	defer s.observe(ctx, scenario.StepPayments)(&err)
 	if q.Fail {
-		return nil, s.fail(ctx, scenario.StepPayments, q)
+		return nil, s.fail(ctx, s.db, scenario.StepPayments, q)
 	}
 	return queryAll(ctx, s.db,
 		`SELECT p.id, p.amount_cents, p.method FROM pg_sleep($2) CROSS JOIN payments p WHERE p.customer_id = $1 ORDER BY p.id`,
@@ -118,7 +118,7 @@ func (s *Store) Payments(ctx context.Context, customerID int64, q report.Query) 
 func (s *Store) Recommendations(ctx context.Context, customerID int64, q report.Query) (_ []report.Product, err error) {
 	defer s.observe(ctx, scenario.StepRecommendations)(&err)
 	if q.Fail {
-		return nil, s.fail(ctx, scenario.StepRecommendations, q)
+		return nil, s.fail(ctx, s.db, scenario.StepRecommendations, q)
 	}
 	return queryAll(ctx, s.db,
 		`SELECT p.id, p.name FROM pg_sleep($2) CROSS JOIN recommendations r JOIN products p ON p.id = r.product_id
@@ -127,9 +127,92 @@ func (s *Store) Recommendations(ctx context.Context, customerID int64, q report.
 		func(rows *sql.Rows, p *report.Product) error { return rows.Scan(&p.ID, &p.Name) })
 }
 
+// SaveReport writes r as the report of run runID: a header row, then one line per order, payment and
+// recommendation, in a single transaction. The server sleeps q.Delay between the header and the lines, so a
+// cancellation (or q.Fail) lands with the report half written; the transaction makes sure none of it is
+// kept.
+func (s *Store) SaveReport(ctx context.Context, runID string, r report.Report, q report.Query) (err error) {
+	defer s.observe(ctx, scenario.StepSaveReport)(&err)
+
+	// BeginTx ties the transaction to ctx: if ctx is cancelled before Commit, database/sql rolls it back
+	// on its own, and every later call on tx fails.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return withContextErr(ctx, err)
+	}
+	if err := s.writeReport(ctx, tx, runID, r, q); err != nil {
+		// After a cancellation database/sql has already rolled back and this returns ErrTxDone.
+		_ = tx.Rollback()
+		return fmt.Errorf("report transaction rolled back: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("committing report: %w", withContextErr(ctx, err))
+	}
+	return nil
+}
+
+func (s *Store) writeReport(ctx context.Context, tx *sql.Tx, runID string, r report.Report, q report.Query) error {
+	var reportID int64
+	err := tx.QueryRowContext(ctx, `INSERT INTO reports (run_id, customer_id) VALUES ($1, $2) RETURNING id`,
+		runID, r.Customer.ID).Scan(&reportID)
+	if err != nil {
+		return withContextErr(ctx, err)
+	}
+	s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerDB, Step: string(scenario.StepSaveReport), Kind: timeline.KindInfo,
+		Message: "header inserted, not committed yet"})
+
+	if q.Fail {
+		return s.fail(ctx, tx, scenario.StepSaveReport, q)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_sleep($1)`, q.Delay.Seconds()); err != nil {
+		return withContextErr(ctx, err)
+	}
+
+	type line struct {
+		section string
+		itemID  int64
+	}
+	var lines []line
+	for _, o := range r.Orders {
+		lines = append(lines, line{"order", o.ID})
+	}
+	for _, p := range r.Payments {
+		lines = append(lines, line{"payment", p.ID})
+	}
+	for _, p := range r.Recommendations {
+		lines = append(lines, line{"recommendation", p.ID})
+	}
+	for _, l := range lines {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO report_lines (report_id, section, item_id) VALUES ($1, $2, $3)`,
+			reportID, l.section, l.itemID); err != nil {
+			return withContextErr(ctx, err)
+		}
+	}
+	return nil
+}
+
+// ReportRows counts the rows saved for run runID's report, header and lines together. It is how the demo
+// proves a cancelled save left nothing behind.
+func (s *Store) ReportRows(ctx context.Context, runID string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT (SELECT count(*) FROM reports WHERE run_id = $1)
+		     + (SELECT count(*) FROM report_lines l JOIN reports r ON r.id = l.report_id WHERE r.run_id = $1)`,
+		runID).Scan(&n)
+	if err != nil {
+		return 0, fmt.Errorf("counting report rows: %w", err)
+	}
+	return n, nil
+}
+
+// execer runs a statement: the pool, or a transaction.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
 // fail sleeps q.Delay on the server and then has the server raise an error naming the step.
-func (s *Store) fail(ctx context.Context, step scenario.Step, q report.Query) error {
-	_, err := s.db.ExecContext(ctx, `SELECT canceldemo_fail($2) FROM pg_sleep($1)`,
+func (s *Store) fail(ctx context.Context, db execer, step scenario.Step, q report.Query) error {
+	_, err := db.ExecContext(ctx, `SELECT canceldemo_fail($2) FROM pg_sleep($1)`,
 		q.Delay.Seconds(), "injected failure in "+string(step))
 	if err == nil {
 		return fmt.Errorf("%s: injected failure was not raised", step)

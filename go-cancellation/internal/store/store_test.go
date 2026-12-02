@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"os"
 	"reflect"
@@ -214,6 +215,63 @@ func TestInjectedFailureIsRaisedByThePostgresServer(t *testing.T) {
 			}
 			if took := time.Since(start); took < q.Delay {
 				t.Errorf("%s with Fail returned after %v, want after the %v delay", tc.step, took, q.Delay)
+			}
+		})
+	}
+}
+
+func TestSaveReport(t *testing.T) {
+	t.Parallel()
+	s, _ := openTestStore(t, "canceldemo-test-save")
+	rep := report.Report{
+		Customer:        report.Customer{ID: 1, Name: "Ada Lovelace"},
+		Orders:          []report.Order{{ID: 101, TotalCents: 4200}, {ID: 102, TotalCents: 1999}},
+		Payments:        []report.Payment{{ID: 201, AmountCents: 4200, Method: "card"}},
+		Recommendations: []report.Product{{ID: 301, Name: "Analytical Engine manual"}},
+	}
+
+	tests := []struct {
+		name     string
+		q        report.Query
+		cancelAt time.Duration
+		wantErr  error
+		wantRows int
+	}{
+		// A header plus one line per order, payment and recommendation.
+		{name: "commits the header and every line", q: report.Query{Delay: 100 * time.Millisecond}, wantRows: 5},
+		{name: "cancel between inserts rolls everything back", q: report.Query{Delay: 3 * time.Second},
+			cancelAt: 300 * time.Millisecond, wantErr: context.Canceled, wantRows: 0},
+		{name: "failure between inserts rolls everything back", q: report.Query{Delay: 100 * time.Millisecond, Fail: true},
+			wantRows: 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runID := "save-" + rand.Text()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelAt > 0 {
+				time.AfterFunc(tc.cancelAt, cancel)
+			}
+
+			start := time.Now()
+			err := s.SaveReport(ctx, runID, rep, tc.q)
+			switch {
+			case tc.q.Fail && (err == nil || !strings.Contains(err.Error(), "injected failure in save-report")):
+				t.Errorf("SaveReport() with Fail: error = %v, want Postgres's injected failure", err)
+			case !tc.q.Fail && !errors.Is(err, tc.wantErr):
+				t.Errorf("SaveReport() error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.cancelAt > 0 && time.Since(start) > time.Second {
+				t.Errorf("SaveReport() returned %v after start, want promptly after the cancel", time.Since(start))
+			}
+
+			rows, err := s.ReportRows(t.Context(), runID)
+			if err != nil {
+				t.Fatalf("ReportRows() error = %v", err)
+			}
+			if rows != tc.wantRows {
+				t.Errorf("ReportRows() = %d after SaveReport, want %d", rows, tc.wantRows)
 			}
 		})
 	}

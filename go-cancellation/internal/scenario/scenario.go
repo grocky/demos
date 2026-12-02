@@ -22,6 +22,7 @@ const (
 	StepOrders          Step = "orders"
 	StepPayments        Step = "payments"
 	StepRecommendations Step = "recommendations"
+	StepSaveReport      Step = "save-report"
 )
 
 // Duration is a time.Duration that reads and writes as a Go duration string ("1.5s") in JSON, so knobs are
