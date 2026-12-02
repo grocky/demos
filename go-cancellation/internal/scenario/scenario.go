@@ -399,6 +399,77 @@ func Catalog() []Scenario {
 			},
 		},
 		{
+			Name: "severed-chain",
+			Description: "The mistake: someone wrapped the app call in a 5s timeout on a fresh root, " +
+				"context.WithTimeout(context.Background(), 5s). The timeout works, so it looks right. But the " +
+				"client hangs up at 1s and the server's own 2s request timeout fires, and neither reaches the " +
+				"app: the queries run on until the 5s timeout stops them. Compare severed-chain-fixed.",
+			Knobs: Knobs{
+				Propagation:    map[Boundary]Mode{BoundaryHTTPApp: ModeNewRoot},
+				RequestTimeout: Duration(2 * time.Second),
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(10 * time.Second),
+					StepPayments:        Duration(10 * time.Second),
+					StepRecommendations: Duration(10 * time.Second),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:       OutcomeClientCancelled,
+				Done:          []Step{StepLoadCustomer},
+				Cancelled:     fanOutSteps,
+				CleanedUp:     true,
+				OutliveClient: fanOutSteps,
+			},
+		},
+		{
+			Name: "severed-chain-fixed",
+			Description: "The fix for severed-chain: the same 5s timeout, derived from the request's context, " +
+				"context.WithTimeout(ctx, 5s). A derived timeout can only shorten its parent's, so the client " +
+				"hanging up at 1s still reaches every query.",
+			Knobs: Knobs{
+				Propagation:    map[Boundary]Mode{BoundaryHTTPApp: ModeDerivedTimeout},
+				RequestTimeout: Duration(2 * time.Second),
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(10 * time.Second),
+					StepPayments:        Duration(10 * time.Second),
+					StepRecommendations: Duration(10 * time.Second),
+				},
+				ClientCancelAfter: Duration(1 * time.Second),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      []Step{StepLoadCustomer},
+				Cancelled: fanOutSteps,
+				CleanedUp: true,
+			},
+		},
+		{
+			Name: "request-ctx-in-background",
+			Description: "The opposite mistake: the run succeeds, then the app starts the customer notification " +
+				"in the background with the request's own context. The server cancels that context the moment " +
+				"the handler returns, so the notification is cancelled before it is sent. The fix, used by " +
+				"every other scenario, is context.WithoutCancel with the notification's own timeout.",
+			Knobs: Knobs{
+				Propagation: map[Boundary]Mode{BoundaryAppBackground: ModeRequestCtx},
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(300 * time.Millisecond),
+					StepPayments:        Duration(250 * time.Millisecond),
+					StepRecommendations: Duration(400 * time.Millisecond),
+					StepNotify:          Duration(1 * time.Second),
+				},
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeReport,
+				Done:      []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepSaveReport},
+				Cancelled: []Step{StepNotify},
+				Saved:     true,
+			},
+		},
+		{
 			Name: "fan-out-fail-fast",
 			Description: "Payments fails after 1s while orders and recommendations would take 10s. Without " +
 				"payments there is no report, so the errgroup cancels the other two at once, with the " +
