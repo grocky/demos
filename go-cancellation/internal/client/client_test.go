@@ -306,3 +306,24 @@ func TestActivity(t *testing.T) {
 		t.Errorf("Activity() = %+v, want pid 42 running for 1.5s", got)
 	}
 }
+
+func TestRuntime(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/runtime" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"goroutines":12,"scoring":{"busy":1,"goroutines":2},"pool":{"open":5,"inUse":5,"idle":0,"waitCount":7,"waitDuration":3000000000}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := client.New(srv.URL, srv.Client()).Runtime(t.Context())
+	if err != nil {
+		t.Fatalf("Runtime() error = %v", err)
+	}
+	want := web.PoolStats{Open: 5, InUse: 5, WaitCount: 7, WaitDuration: 3 * time.Second}
+	if got.Goroutines != 12 || got.Pool != want {
+		t.Errorf("Runtime() = %+v, want 12 goroutines and pool %+v", got, want)
+	}
+}

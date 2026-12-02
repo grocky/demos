@@ -51,6 +51,15 @@ func (c *Client) Activity(ctx context.Context) ([]store.ActiveQuery, error) {
 	return out, nil
 }
 
+// Runtime returns the server's gauges: goroutines, scoring, and the connection pool.
+func (c *Client) Runtime(ctx context.Context) (web.Runtime, error) {
+	var out web.Runtime
+	if err := c.getJSON(ctx, "/api/runtime", &out); err != nil {
+		return web.Runtime{}, fmt.Errorf("reading the server's gauges: %w", err)
+	}
+	return out, nil
+}
+
 // WaitForFinish polls a run's timeline every interval until its request has finished, and returns the events
 // after the first seen ones: what happened on the server after this client stopped reading the stream.
 func (c *Client) WaitForFinish(ctx context.Context, runID string, seen int, interval time.Duration) ([]timeline.Event, error) {
