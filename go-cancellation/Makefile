@@ -36,8 +36,8 @@ lint: ## Check formatting and run go vet and staticcheck
 	staticcheck ./...
 
 .PHONY: serve
-serve: build ## Run the server with the UI on :8080
-	./bin/canceldemo serve --db-url '$(DATABASE_URL)'
+serve: build ## Run the server with the UI on :8080; it accepts shutdown requests from this machine
+	./bin/canceldemo serve --db-url '$(DATABASE_URL)' --allow-shutdown
 
 .PHONY: demo
 demo: build ## Run SCENARIO from the CLI against SERVER
