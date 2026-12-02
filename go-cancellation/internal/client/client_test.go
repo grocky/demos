@@ -126,6 +126,37 @@ func TestRunPropagatesItsDeadlineOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+func TestShutdownAsksTheServerToShutDown(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "accepted", status: http.StatusAccepted},
+		{name: "not enabled on the server", status: http.StatusNotFound, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var got string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = r.Method + " " + r.URL.Path
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+
+			err := client.New(srv.URL, srv.Client()).Shutdown(t.Context())
+			if (err != nil) != tc.wantErr {
+				t.Errorf("Shutdown() error = %v, want error: %v", err, tc.wantErr)
+			}
+			if got != "POST /api/admin/shutdown" {
+				t.Errorf("server received %q, want POST /api/admin/shutdown", got)
+			}
+		})
+	}
+}
+
 func TestFormatEvent(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

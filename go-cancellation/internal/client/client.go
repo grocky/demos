@@ -168,8 +168,26 @@ func prefixed(prefix, s string) string {
 	return prefix + s
 }
 
+// Shutdown asks the server to shut down gracefully, as a signal would. The server must have been started with
+// --allow-shutdown.
+func (c *Client) Shutdown(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/admin/shutdown", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("asking the server to shut down: %w", withContextErr(ctx, err))
+	}
+	defer resp.Body.Close()
+	if err := checkStatus(resp); err != nil {
+		return fmt.Errorf("asking the server to shut down (is it running with --allow-shutdown?): %w", err)
+	}
+	return nil
+}
+
 func checkStatus(resp *http.Response) error {
-	if resp.StatusCode == http.StatusOK {
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return nil
 	}
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
