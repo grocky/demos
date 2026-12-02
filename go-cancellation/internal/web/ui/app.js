@@ -29,6 +29,52 @@ function showDescription() {
     notes.push(`The client asks the server to shut down after ${s.knobs.shutdownServerAfter} (start it with --allow-shutdown).`);
   }
   $("auto-cancel").textContent = notes.join(" ");
+  showCode(s);
+}
+
+// showCode shows the lines of the demo's code that make the scenario what it is, next to its pair's.
+function showCode(s) {
+  const pair = s && scenarios.find((p) => p.name === s.pairedWith);
+  const figures = [s, pair].filter((x) => x && x.code).map((x) => {
+    const fig = document.createElement("figure");
+    const caption = document.createElement("figcaption");
+    caption.textContent = x === s ? x.code.file : `compare with ${x.name}: ${x.code.file}`;
+    const pre = document.createElement("pre");
+    const code = document.createElement("code");
+    code.textContent = x.code.lines;
+    pre.append(code);
+    fig.append(caption, pre);
+    return fig;
+  });
+  $("code").replaceChildren(...figures);
+  $("code-panel").hidden = figures.length === 0;
+}
+
+let lastRun = null; // the scenario and run ID of the last run, for pinning
+
+// pin copies the last run's timeline next to the live one, so the next run can be read against it.
+function pin() {
+  $("pinned-events").replaceChildren(...[...$("events").children].map((row) => row.cloneNode(true)));
+  $("pinned-result").textContent = $("result").textContent;
+  $("pinned-name").textContent = lastRun.scenario;
+  $("pinned-run-id").textContent = lastRun.runId || "";
+  const pair = scenarios.find((s) => s.name === lastRun.scenario)?.pairedWith;
+  $("run-pair").hidden = !pair;
+  $("run-pair").textContent = pair ? `Run ${pair}` : "";
+  $("run-pair").dataset.scenario = pair || "";
+  $("pinned").hidden = false;
+  $("timelines").classList.add("comparing");
+}
+
+function unpin() {
+  $("pinned").hidden = true;
+  $("timelines").classList.remove("comparing");
+}
+
+function runPair() {
+  $("scenario").value = $("run-pair").dataset.scenario;
+  showDescription();
+  startRun();
 }
 
 const DEADLINE_HEADER = "X-Request-Deadline";
@@ -83,6 +129,8 @@ function clientEvent(kind, message) {
 function setRunning(running) {
   $("start").disabled = running;
   $("cancel").disabled = !running;
+  $("run-pair").disabled = running;
+  $("pin").disabled = running || !$("events").children.length;
 }
 
 let startedAt = 0;
@@ -100,6 +148,7 @@ async function startRun() {
   $("result").textContent = "";
   $("run-id").textContent = "";
   controller = new AbortController();
+  lastRun = { scenario: $("scenario").value, runId: null };
   startedAt = performance.now();
   setRunning(true);
   clientEvent("start", "fetch POST /api/runs");
@@ -149,6 +198,7 @@ async function startRun() {
       return;
     }
     runId = resp.headers.get("X-Run-Id");
+    lastRun.runId = runId;
     $("run-id").textContent = runId;
     await readStream(resp.body);
     if (backgroundPending(streamed)) await showBackground(runId);
@@ -286,6 +336,9 @@ function handleLine(line) {
 $("scenario").addEventListener("change", showDescription);
 $("start").addEventListener("click", startRun);
 $("cancel").addEventListener("click", () => controller && controller.abort());
+$("pin").addEventListener("click", pin);
+$("unpin").addEventListener("click", unpin);
+$("run-pair").addEventListener("click", runPair);
 loadScenarios();
 setInterval(pollActivity, 250);
 setInterval(pollRuntime, 250);

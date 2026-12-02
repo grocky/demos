@@ -104,3 +104,25 @@ code { font-family: ui-monospace, monospace; font-size: 0.85em; }
 .gauges { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.75rem; margin: 0.5rem 0; }
 .gauges dt { color: var(--muted); }
 .gauges dd { margin: 0; font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+
+.work { display: flex; flex-direction: column; gap: 1.5rem; min-width: 0; }
+.excerpts { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; align-items: end; }
+.excerpts figure { margin: 0; min-width: 0; }
+.excerpts figcaption { color: var(--muted); font: 0.8rem ui-monospace, monospace; margin-bottom: 0.25rem; }
+.excerpts pre {
+  margin: 0;
+  padding: 0.75rem;
+  white-space: pre-wrap; /* on a projector a hidden scrollbar hides the line that matters */
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.8rem;
+  tab-size: 4;
+}
+.timelines.comparing { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+.timelines.comparing table { font-size: 0.8rem; }
+#pinned .buttons { margin: 0 0 0.5rem; }
+
+@media (max-width: 1100px) {
+  .timelines.comparing { grid-template-columns: 1fr; }
+}

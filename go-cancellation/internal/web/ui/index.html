@@ -24,6 +24,7 @@
       <div class="buttons">
         <button id="start" type="button">Start</button>
         <button id="cancel" type="button" disabled>Cancel</button>
+        <button id="pin" type="button" disabled>Pin this run</button>
       </div>
       <p id="auto-cancel" class="description"></p>
 
@@ -42,16 +43,40 @@
       </dl>
     </section>
 
-    <section aria-label="Timeline">
-      <h2>Timeline <span id="run-id" class="run-id"></span></h2>
-      <table>
-        <thead>
-          <tr><th class="num">ms</th><th>Layer</th><th>Step</th><th>What</th><th>Detail</th></tr>
-        </thead>
-        <tbody id="events"></tbody>
-      </table>
-      <p id="result" class="result" role="status"></p>
-    </section>
+    <div class="work">
+      <section id="code-panel" class="code-panel" aria-label="The code" hidden>
+        <h2>The code</h2>
+        <div id="code" class="excerpts"></div>
+      </section>
+
+      <div id="timelines" class="timelines">
+        <section aria-label="Timeline">
+          <h2>Timeline <span id="run-id" class="run-id"></span></h2>
+          <table>
+            <thead>
+              <tr><th class="num">ms</th><th>Layer</th><th>Step</th><th>What</th><th>Detail</th></tr>
+            </thead>
+            <tbody id="events"></tbody>
+          </table>
+          <p id="result" class="result" role="status"></p>
+        </section>
+
+        <section id="pinned" aria-label="Pinned timeline" hidden>
+          <h2>Pinned: <span id="pinned-name"></span> <span id="pinned-run-id" class="run-id"></span></h2>
+          <div class="buttons">
+            <button id="run-pair" type="button" hidden></button>
+            <button id="unpin" type="button">Unpin</button>
+          </div>
+          <table>
+            <thead>
+              <tr><th class="num">ms</th><th>Layer</th><th>Step</th><th>What</th><th>Detail</th></tr>
+            </thead>
+            <tbody id="pinned-events"></tbody>
+          </table>
+          <p id="pinned-result" class="result"></p>
+        </section>
+      </div>
+    </div>
   </main>
 
   <script src="/ui/app.js"></script>
