@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/grocky/demos/go-cancellation/internal/client"
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/web"
 )
 
@@ -108,4 +110,16 @@ func probe(ctx context.Context, r Runner, cfg Config, p Probe) Probe {
 		p.Err = errors.New(result.Error)
 	}
 	return p
+}
+
+// WithoutDelays is knob overrides that set every step's delay to zero, so that a probe's latency is time
+// spent waiting for the server rather than time its scenario asks for.
+func WithoutDelays() json.RawMessage {
+	steps := []scenario.Step{scenario.StepLoadCustomer, scenario.StepOrders, scenario.StepPayments,
+		scenario.StepRecommendations, scenario.StepScore, scenario.StepSaveReport, scenario.StepAudit, scenario.StepNotify}
+	zero := make([]string, len(steps))
+	for i, s := range steps {
+		zero[i] = fmt.Sprintf("%q: \"0s\"", s)
+	}
+	return json.RawMessage(`{"delays": {` + strings.Join(zero, ", ") + `}}`)
 }

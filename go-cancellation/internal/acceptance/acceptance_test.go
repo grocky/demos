@@ -429,7 +429,7 @@ func TestPoolExhaustion(t *testing.T) {
 				Concurrency: 6,
 				CancelAfter: 300 * time.Millisecond,
 				Probe:       "happy-path",
-				ProbeKnobs:  noDelays,
+				ProbeKnobs:  load.WithoutDelays(),
 				ProbeEvery:  500 * time.Millisecond,
 				Duration:    1500 * time.Millisecond,
 			}
@@ -456,7 +456,3 @@ func TestPoolExhaustion(t *testing.T) {
 		})
 	}
 }
-
-// noDelays overrides every query delay of happy-path to zero, so a probe's latency is time spent waiting
-// rather than time the scenario asks for.
-var noDelays = json.RawMessage(`{"delays": {"load-customer": "0s", "orders": "0s", "payments": "0s", "recommendations": "0s", "save-report": "0s", "audit": "0s", "notify": "0s"}}`)

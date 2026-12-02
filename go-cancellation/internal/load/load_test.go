@@ -12,6 +12,7 @@ import (
 
 	"github.com/grocky/demos/go-cancellation/internal/client"
 	"github.com/grocky/demos/go-cancellation/internal/load"
+	"github.com/grocky/demos/go-cancellation/internal/scenario"
 	"github.com/grocky/demos/go-cancellation/internal/web"
 )
 
@@ -124,4 +125,24 @@ func (r refusingRunner) Run(_ context.Context, req web.StartRunRequest, _ client
 		return "probe", nil
 	}
 	return "", r.err
+}
+
+func TestWithoutDelaysZeroesEveryDelayOfTheProbe(t *testing.T) {
+	t.Parallel()
+	for _, sc := range scenario.Catalog() {
+		if sc.Name != "happy-path" {
+			continue
+		}
+		knobs, err := sc.Knobs.WithOverrides(load.WithoutDelays())
+		if err != nil {
+			t.Fatalf("WithOverrides(WithoutDelays()) error = %v", err)
+		}
+		for step, d := range knobs.Delays {
+			if d != 0 {
+				t.Errorf("happy-path with WithoutDelays(): %s delay = %s, want 0", step, d.Std())
+			}
+		}
+		return
+	}
+	t.Fatal("catalog has no happy-path scenario")
 }
