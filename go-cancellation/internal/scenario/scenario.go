@@ -23,7 +23,10 @@ const (
 	StepOrders          Step = "orders"
 	StepPayments        Step = "payments"
 	StepRecommendations Step = "recommendations"
-	StepSaveReport      Step = "save-report"
+	// StepScore is not a query: it is CPU-bound work in a library, between gathering the data and saving
+	// the report. Its delay is how long the scoring keeps the CPU busy.
+	StepScore      Step = "score"
+	StepSaveReport Step = "save-report"
 	// StepAudit records how the run ended. It runs detached from the run's cancellation, so it happens
 	// however the run ends.
 	StepAudit Step = "audit"
@@ -108,6 +111,8 @@ type Knobs struct {
 	Delays map[Step]Duration `json:"delays,omitempty"`
 	// Propagation sets how the context crosses each boundary. Boundaries not listed propagate it.
 	Propagation map[Boundary]Mode `json:"propagation,omitempty"`
+	// ScoreMode picks how the app calls the scoring library, which has no context. Empty means cooperative.
+	ScoreMode ScoreMode `json:"scoreMode,omitempty"`
 	// FailStep names a step whose query raises an error on the database server after its delay.
 	FailStep Step `json:"failStep,omitempty"`
 	// ClientCancelAfter is when the client (UI or CLI) cancels the run by hanging up. Zero means it never
@@ -155,7 +160,36 @@ func (k Knobs) Validate() error {
 			return fmt.Errorf("%w: mode %q is not available at boundary %q", ErrInvalidKnobs, m, b)
 		}
 	}
+	if !slices.Contains(scoreModes, k.Scoring()) {
+		return fmt.Errorf("%w: unknown score mode %q", ErrInvalidKnobs, k.ScoreMode)
+	}
 	return nil
+}
+
+// ScoreMode is how the app calls the scoring step, whose library takes no context.
+type ScoreMode string
+
+const (
+	// ScoreCooperative calls ScoreContext, the version that checks ctx: the fix, when you own the code.
+	ScoreCooperative ScoreMode = "cooperative"
+	// ScoreBlocking calls Score and waits: the caller cannot leave until scoring is over.
+	ScoreBlocking ScoreMode = "blocking"
+	// ScoreAbandon calls Score in a goroutine and stops waiting when ctx is done. The caller is free, but the
+	// work runs on; a buffered result channel lets the goroutine exit when it ends.
+	ScoreAbandon ScoreMode = "abandon"
+	// ScoreAbandonLeaky is ScoreAbandon with an unbuffered channel: once the caller has left, nobody receives
+	// the result, and the goroutine blocks on its send forever.
+	ScoreAbandonLeaky ScoreMode = "abandon-leaky"
+)
+
+var scoreModes = []ScoreMode{ScoreCooperative, ScoreBlocking, ScoreAbandon, ScoreAbandonLeaky}
+
+// Scoring returns how the app calls the scoring step.
+func (k Knobs) Scoring() ScoreMode {
+	if k.ScoreMode == "" {
+		return ScoreCooperative
+	}
+	return k.ScoreMode
 }
 
 // ModeAt returns how the context crosses boundary b.

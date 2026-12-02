@@ -263,3 +263,31 @@ func TestCatalogKnobsAreValid(t *testing.T) {
 		}
 	}
 }
+
+func TestScoreModeKnob(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		overrides string
+		want      scenario.ScoreMode
+		wantErr   error
+	}{
+		{name: "cooperative by default", overrides: ``, want: scenario.ScoreCooperative},
+		{name: "blocking", overrides: `{"scoreMode": "blocking"}`, want: scenario.ScoreBlocking},
+		{name: "abandon", overrides: `{"scoreMode": "abandon"}`, want: scenario.ScoreAbandon},
+		{name: "abandon, leaking the goroutine", overrides: `{"scoreMode": "abandon-leaky"}`, want: scenario.ScoreAbandonLeaky},
+		{name: "unknown mode", overrides: `{"scoreMode": "ignore"}`, wantErr: scenario.ErrInvalidKnobs},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := scenario.Knobs{}.WithOverrides(json.RawMessage(tc.overrides))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("WithOverrides(%s) error = %v, want %v", tc.overrides, err, tc.wantErr)
+			}
+			if err == nil && got.Scoring() != tc.want {
+				t.Errorf("WithOverrides(%s).Scoring() = %q, want %q", tc.overrides, got.Scoring(), tc.want)
+			}
+		})
+	}
+}
