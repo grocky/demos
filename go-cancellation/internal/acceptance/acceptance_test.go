@@ -58,6 +58,7 @@ func TestScenarios(t *testing.T) {
 			checkSteps(t, sc.Expect, events)
 			checkNoOrphanedWork(t, events)
 			checkNothingLeftRunning(t, st)
+			checkSaved(t, sc.Expect, st, runID)
 		})
 	}
 }
@@ -154,6 +155,22 @@ func checkNothingLeftRunning(t *testing.T, st *store.Store) {
 	}
 	if len(active) > 0 {
 		t.Errorf("queries still running on Postgres after the run finished: %+v", active)
+	}
+}
+
+// checkSaved confirms the run's report is in the database if it should be, and that not a single row of it
+// is if it should not.
+func checkSaved(t *testing.T, want scenario.Expectation, st *store.Store, runID string) {
+	t.Helper()
+	rows, err := st.ReportRows(t.Context(), runID)
+	if err != nil {
+		t.Fatalf("ReportRows(%s) error = %v", runID, err)
+	}
+	if want.Saved && rows == 0 {
+		t.Errorf("no report rows saved for run %s, want the report saved", runID)
+	}
+	if !want.Saved && rows > 0 {
+		t.Errorf("%d report rows saved for run %s, want none", rows, runID)
 	}
 }
 

@@ -102,6 +102,9 @@ type Expectation struct {
 	Cause string `json:"cause,omitempty"`
 	// Skipped lists optional steps the report leaves out.
 	Skipped []Step `json:"skipped,omitempty"`
+	// Saved says whether the report is in the database once the run is over. A run that does not save it
+	// must leave none of it behind.
+	Saved bool `json:"saved,omitempty"`
 }
 
 // Scenario is a named preset of knobs that demonstrates one kind of cancellation.
@@ -115,6 +118,8 @@ type Scenario struct {
 var (
 	allSteps    = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations, StepSaveReport}
 	fanOutSteps = []Step{StepOrders, StepPayments, StepRecommendations}
+	// fanOutAndLoad is every step that reads: all but saving the report.
+	fanOutAndLoad = []Step{StepLoadCustomer, StepOrders, StepPayments, StepRecommendations}
 )
 
 // Catalog returns every scenario, in the order a presenter would run them. Each call returns fresh values, so
@@ -132,7 +137,7 @@ func Catalog() []Scenario {
 					StepRecommendations: Duration(400 * time.Millisecond),
 				},
 			},
-			Expect: Expectation{Outcome: OutcomeReport, Done: allSteps},
+			Expect: Expectation{Outcome: OutcomeReport, Done: allSteps, Saved: true},
 		},
 		{
 			Name: "client-abort",
@@ -215,6 +220,28 @@ func Catalog() []Scenario {
 				Cancelled: []Step{StepRecommendations},
 				Cause:     "query timeout",
 				Skipped:   []Step{StepRecommendations},
+				Saved:     true,
+			},
+		},
+		{
+			Name: "rollback-on-cancel",
+			Description: "The client gives up while the report is being saved: the header row is written, the " +
+				"lines are not. The transaction was begun with the request context, so cancelling it rolls the " +
+				"transaction back and not one row of the report is kept.",
+			Knobs: Knobs{
+				Delays: map[Step]Duration{
+					StepLoadCustomer:    Duration(200 * time.Millisecond),
+					StepOrders:          Duration(300 * time.Millisecond),
+					StepPayments:        Duration(250 * time.Millisecond),
+					StepRecommendations: Duration(400 * time.Millisecond),
+					StepSaveReport:      Duration(5 * time.Second),
+				},
+				ClientCancelAfter: Duration(1500 * time.Millisecond),
+			},
+			Expect: Expectation{
+				Outcome:   OutcomeClientCancelled,
+				Done:      fanOutAndLoad,
+				Cancelled: []Step{StepSaveReport},
 			},
 		},
 	}
