@@ -205,7 +205,7 @@ type Scenario struct {
 | `fan-out-fail-fast` | 5, 6 | payments query raises an error at 1s, others delay 10s | Orders and recommendations cancelled; cause is the payments error. |
 | `rollback-on-cancel` | 7 | save-report delay 5s, slept on the server between the header insert and the line inserts; client cancels at 1.5s, about 0.9s into the save | Transaction rolled back; the run's report has zero rows (`reports` and `report_lines` are keyed by run ID, so the acceptance suite counts them). The success scenarios expect their rows saved. |
 | `detached-audit` | 8, 9 | 10s fan-out delays, audit delay 1s, `AuditTimeout=3s`; client cancels at 1.5s | `AfterFunc` cleanup runs at the moment of cancel, before the queries notice. The audit starts after the queries are cancelled and finishes a second after the client left; the audit row records the run as cancelled. The server waits for it before `finished`. Every scenario is audited exactly once, so the acceptance suite checks this for all of them. |
-| `graceful-shutdown` | 10 | long delays; presenter shuts the server down mid-run | Phase 1 "draining" (new runs refused, in-flight continue); phase 2 cancel with `ErrServerShutdown`. |
+| `graceful-shutdown` | 10 | 10s fan-out delays; the client calls `POST /api/admin/shutdown` at 1s (`shutdownServerAfter`; server started with `--allow-shutdown`) | Phase 1 "draining": an http event on the run's timeline, new connections refused, the run carries on for `--drain-timeout`. Phase 2: every layer cancelled with `ErrServerShutdown`; the client, still connected, gets the result line with that cause (the handler tells a server-side cancel apart from a hang-up by its cause). The audit is still written. |
 
 The anti-pattern scenarios for type 11 have their own catalog in section 6.
 
@@ -387,30 +387,35 @@ sequenceDiagram
 
 ### Graceful shutdown sequence
 
+The lifecycle lives in `web.Server.Serve`, so it is tested like the rest of the HTTP layer; `main` only
+supplies the root context and the listener.
+
 ```mermaid
 sequenceDiagram
-    participant OS
-    participant M as main
+    participant OS as SIGTERM / Ctrl-C / POST /api/admin/shutdown
+    participant V as Serve (internal/web)
     participant S as http.Server
     participant R as in-flight run
 
-    OS->>M: SIGTERM
-    M->>M: root ctx Done (signal.NotifyContext)
-    M->>S: Shutdown(ctx with drainTimeout)
+    OS->>V: ctx Done
+    V->>R: timeline: "draining, N s to finish"
+    V->>S: Shutdown(ctx with drainTimeout)
     Note over S: stops accepting, new runs refused
     Note over R: keeps running (Shutdown does not cancel it)
     alt run finishes within drainTimeout
         R-->>S: response complete
     else drainTimeout expires
-        M->>M: cancelBase(ErrServerShutdown)
-        M-->>R: request ctx cancelled with cause ErrServerShutdown
-        R-->>S: returns early
+        V->>V: cancelBase(ErrServerShutdown)
+        V-->>R: request ctx cancelled with cause ErrServerShutdown
+        R-->>S: result line with the cause (the client is still connected)
+        V->>S: Shutdown again, bounded: wait for the cancelled runs to return
     end
-    M->>M: wait for goroutines, close DB pool, exit
+    V-->>OS: return; main closes the DB pool and exits
 ```
 
 The admin endpoint `POST /api/admin/shutdown` triggers the same path as SIGTERM so it can be driven from the
-UI. It is only registered when the server is started with `--allow-shutdown`, and it binds to localhost.
+UI or `canceldemo run --shutdown-server-after`. `Serve` only adds it with `--allow-shutdown`, and it only
+accepts requests from a loopback address.
 
 ## 8. Interfaces
 
@@ -429,10 +434,11 @@ UI. It is only registered when the server is started with `--allow-shutdown`, an
 ### CLI
 
 ```text
-canceldemo serve      [--addr :8080] [--db-url ...] [--drain-timeout 5s] [--max-open-conns 5]
+canceldemo serve      [--addr localhost:8080] [--db-url ...] [--drain-timeout 5s] [--max-open-conns 5]
                       [--allow-shutdown]
 canceldemo scenarios                          # list the catalog
 canceldemo run        --scenario client-abort [--cancel-after 1.5s] [--timeout 1s] [--propagate-deadline]
+                      [--shutdown-server-after 1s]
                       [--knob request-timeout=2s ...] [--server http://localhost:8080]
 canceldemo watch-db   [--server ...]          # live pg_stat_activity view
 canceldemo load       --scenario dropped-context --concurrency 20 [--cancel-after 500ms]
