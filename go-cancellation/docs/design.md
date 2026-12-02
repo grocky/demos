@@ -301,7 +301,9 @@ sequenceDiagram
 ### Making orphaned work visible
 
 - Each run records when it **ended for the caller** (handler returned or client disconnected). Any later
-  event from the app or DB layer is flagged `Orphaned: true`. The UI shades orphaned events in its own colour,
+  event that is work carrying on (`start`, `done`, `error`, `info`) is flagged `Orphaned: true`. Late
+  `cancelled` and `finished` events are not: they are the cancellation landing, which is exactly what should
+  happen after the caller leaves. With correct propagation a cancelled run has no orphaned events at all. The UI shades orphaned events in its own colour,
   and the run summary reads, for example, *"orphaned work: 7.0s across 1 query; 1 goroutine still running."*
 - `GET /api/runtime` reports goroutine count, busy scorers, and `sql.DBStats` for each pool (`OpenConnections`,
   `InUse`, `WaitCount`, `WaitDuration`). The UI shows them as live gauges.
@@ -328,7 +330,7 @@ type Event struct {
     Elapsed time.Duration // since run start
     Layer   Layer         // client, http, app, db
     Step    Step          // load-customer, orders, payments, ...
-    Kind    Kind          // start, done, cancelled, error, info
+    Kind    Kind          // start, done, cancelled, error, info, finished (always last: all work stopped)
     Err     string        // ctx.Err() or the step error
     Cause   string        // context.Cause(ctx), when different from Err
     Orphaned bool         // emitted after the run ended for the caller (section 6)
@@ -546,14 +548,15 @@ Tracer bullet first, then one cancellation type per slice. Every slice ends gree
 1. **Tracer bullet.** `happy-path` end to end: module, Makefile, compose, schema, store with one query,
    report with one step, `POST /api/runs` streaming NDJSON, a bare UI page, `canceldemo run`. Confirms the
    pgx cancel behaviour (open question 1).
-2. **Client abort** (type 1): full report steps, errgroup fan-out, UI Cancel, CLI Ctrl-C and `--cancel-after`,
-   DB activity panel.
+2. **Client abort** (type 1): errgroup fan-out, UI Cancel, CLI Ctrl-C and `--cancel-after`, DB activity
+   panel and `watch-db`, and `GET /api/runs/{id}/events` (moved up from slice 6: without it, nobody can see
+   the cancellation land after the client hangs up).
 3. **Deadlines and causes** (types 2, 3, 6): request and query timeouts, causes in every event, fallback when
    recommendations time out.
 4. **Fail fast** (type 5).
 5. **Transaction rollback** (type 7).
-6. **Detached audit and AfterFunc cleanup** (types 8, 9), plus `GET /api/runs/{id}/events` for post-disconnect
-   events.
+6. **Detached audit and AfterFunc cleanup** (types 8, 9). The `client-abort` expectation that `AfterFunc`
+   cleanup ran is added here.
 7. **Deadline propagation** (type 4).
 8. **Graceful shutdown** (type 10), including the admin endpoint.
 9. **Dropped context** (section 6): `Propagation` knob with `drop` and `no-ctx-api`, orphaned-event flagging,
