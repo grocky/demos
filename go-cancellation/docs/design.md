@@ -156,12 +156,12 @@ Two subtleties the demo calls out explicitly, because they surprise people:
 - **`http.Server.Shutdown` does not cancel in-flight request contexts.** It only stops accepting connections
   and waits. Cancelling in-flight work needs a `BaseContext` that we cancel ourselves once the grace period
   ends. Scenario `graceful-shutdown` shows both phases.
-- **How the driver cancels matters.** On cancel, pgx can either send a Postgres cancel request (the server
-  stops the query) or just close the socket (the server may keep running `pg_sleep` until it next writes to
-  the client). The DB activity panel makes the difference visible. The store keeps one connection pool per
-  mode and the `DBCancelMode` knob picks one per run, so both are demoable from the UI (scenario
-  `driver-closes-socket` in section 6). The pgx v5 default and the exact handler API are to be confirmed in
-  the first implementation slice (see Open questions).
+- **How the driver cancels matters, and pgx gets it right.** A context reaching the store is not enough by
+  itself: the driver must also tell the *server* to stop. Verified against pgx v5.13: by default it interrupts
+  the socket, then sends a Postgres cancel request while closing the connection. So the server does stop, but
+  the connection is thrown away. The store configures `CancelRequestContextWatcherHandler` instead: the server
+  is asked to cancel straight away and the connection goes back to the pool. Either way, a correctly
+  propagated cancel stops the query on the server, and `pg_stat_activity` proves it.
 
 ## 5. Scenarios
 
@@ -178,7 +178,6 @@ type Knobs struct {
     FailStep       Step                   // "" = none; that step's query raises an error
     Propagation    map[Boundary]Mode      // how ctx crosses each boundary; default "propagate" (section 6)
     ScoreMode      ScoreMode              // how the no-ctx scoring step is called (section 6)
-    DBCancelMode   DBCancelMode           // cancel-request | close-conn (section 4)
     ClientCancelAfter time.Duration       // client-side; used by CLI and UI, never sent to the server
     PropagateDeadline bool                // client sends X-Request-Deadline
 }
@@ -272,7 +271,6 @@ to the other.
 | `abandon-leak` | `ScoreMode=abandon-leaky`; same timing | Caller returns at 1s. At 6s scoring finishes, the goroutine blocks on send, and the goroutine count **never comes back down**. Each run adds one more. | `abandon-uncancellable` (buffered channel) |
 | `cooperative-step` | `ScoreMode=cooperative`; same timing | Scoring stops within ~10ms of the cancel; nothing outlives the request. | (the fix) |
 | `request-ctx-in-background` | `Propagation[app-background]=request-ctx`; no client cancel | The opposite failure: the request *succeeds*, then the background notification is cancelled the moment the handler returns, because `r.Context()` ends with the request. It never sends. | `detached-audit` pattern: `WithoutCancel(ctx)` + its own timeout + an owner that waits for it |
-| `driver-closes-socket` | `DBCancelMode=close-conn`; delay 8s; client cancels at 1s | Go propagated correctly and the store returns at 1s, yet the server-side query may keep running, because the driver closed the socket rather than asking Postgres to cancel. Propagated in Go, not to the server. | `client-abort` (`cancel-request`) |
 | `pool-exhaustion` | Load run: 20 concurrent `dropped-context` runs, each cancelled at 500ms, pool `MaxOpenConns=5`; one `happy-path` run every second alongside | The "why it matters in production" moment. Orphaned queries hold every connection, so healthy `happy-path` runs wait for a connection: their latency jumps from ~50ms to seconds. Pool stats show `WaitCount` and `WaitDuration` climbing. | Same load with `client-abort`: the pool frees in milliseconds and healthy latency stays flat |
 
 ### Example: dropped context, end to end
@@ -466,7 +464,7 @@ go-cancellation/
     report/                  # Service.Generate: the app layer
       unpropagated.go        # deliberately wrong propagation modes (section 6), nothing else
     scoring/                 # Score (no ctx, the "legacy library") and ScoreContext (cooperative)
-    store/                   # Postgres store, one pool per DBCancelMode, schema, activity query
+    store/                   # Postgres store, schema, activity query
       schema.sql
       unpropagated.go        # non-Context database/sql calls (section 6), nothing else
     web/                     # handlers, NDJSON streaming, deadline header, shutdown
@@ -562,20 +560,17 @@ Tracer bullet first, then one cancellation type per slice. Every slice ends gree
    runtime gauges.
 10. **Severed chain and background goroutines**: `new-root` and `request-ctx` modes.
 11. **Uncancellable work**: `scoring` package and all four `ScoreMode`s, busy-scorer gauge.
-12. **Driver cancel modes**: second pool, `driver-closes-socket`.
-13. **Pool exhaustion**: `canceldemo load`, pool stats, the healthy probe.
-14. **Compare view** in the UI: code excerpts, pin and compare with `PairedWith`.
-15. **README** with a presenter script: the order to run scenarios and what to point at in each.
+12. **Pool exhaustion**: `canceldemo load`, pool stats, the healthy probe.
+13. **Compare view** in the UI: code excerpts, pin and compare with `PairedWith`.
+14. **README** with a presenter script: the order to run scenarios and what to point at in each.
 
 ## 14. Open questions
 
-1. **pgx cancel behaviour.** Confirm what pgx v5 does by default when a context is cancelled (cancel request vs.
-   socket deadline) and how to select each, so the `DBCancelMode` knob can show both. Settle this in slice 1.
+1. ~~**pgx cancel behaviour.**~~ Resolved in slice 1: both of pgx's handlers stop the query on the server (see
+   section 4), so the planned `driver-closes-socket` scenario and its `DBCancelMode` knob were dropped.
+   Orphaned server-side queries are shown by the dropped-context scenarios instead.
 2. **Module path.** Proposed `github.com/grocky/demos/go-cancellation`. Confirm the remote.
 3. **Repo-level tooling.** Each demo is self-contained in its own directory with its own `go.mod` and Makefile.
    A root Makefile or `go.work` can come later if more Go demos appear.
 4. **Presenting without Docker.** If a demo machine may lack Docker, an in-memory store that honours context
    could be a fallback, at the cost of losing the "query killed on the server" proof. Proposed: not now.
-5. **Postgres detecting a dead client.** With `close-conn`, how long the orphaned query survives depends on
-   Postgres noticing the socket is gone (`client_connection_check_interval`, Postgres 14+). Proposed: leave it
-   at the default (off) so the orphan is clearly visible, and mention the setting in the presenter script.
