@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 
@@ -19,6 +20,9 @@ import (
 
 //go:embed ui
 var uiFiles embed.FS
+
+// ErrRequestTimeout is the cause recorded when a run takes longer than the server allows.
+var ErrRequestTimeout = errors.New("request timeout")
 
 // Generator is what the HTTP layer needs from the app layer.
 type Generator interface {
@@ -138,6 +142,14 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	runID := rand.Text()
 	run := s.hub.StartRun(runID)
 	ctx := timeline.WithRunID(r.Context(), runID)
+	if limit := knobs.RequestTimeout.Std(); limit > 0 {
+		// The server's own deadline for the run. Every layer below sees it through ctx, and records this
+		// cause when it fires.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, limit,
+			fmt.Errorf("%w: the server allows %s per run", ErrRequestTimeout, limit))
+		defer cancel()
+	}
 	s.hub.Emit(ctx, timeline.Event{Layer: timeline.LayerHTTP, Kind: timeline.KindStart, Message: "scenario " + sc.Name})
 
 	w.Header().Set("Content-Type", "application/x-ndjson")

@@ -322,3 +322,31 @@ func TestDBActivity(t *testing.T) {
 func isFinished(e timeline.Event) bool {
 	return e.Layer == timeline.LayerHTTP && e.Kind == timeline.KindFinished
 }
+
+func TestRequestTimeoutCancelsTheRunWithItsCause(t *testing.T) {
+	t.Parallel()
+	srv, gen, _ := newTestServer(t, make(chan struct{})) // the generator only returns when its context ends
+
+	resp, err := srv.Client().Post(srv.URL+"/api/runs", "application/json",
+		strings.NewReader(`{"scenario": "happy-path", "knobs": {"requestTimeout": "100ms"}}`))
+	if err != nil {
+		t.Fatalf("POST /api/runs error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	var last web.RunLine
+	lines := bufio.NewScanner(resp.Body)
+	for lines.Scan() {
+		last = decodeLine(t, lines.Bytes())
+	}
+
+	if err := <-gen.gotErr; !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("generator's context ended with %v, want context.DeadlineExceeded", err)
+	}
+	if last.Type != "result" || last.Error != context.DeadlineExceeded.Error() {
+		t.Errorf("result line = %+v, want error %q", last, context.DeadlineExceeded)
+	}
+	if !strings.HasPrefix(last.Cause, web.ErrRequestTimeout.Error()) || !strings.Contains(last.Cause, "100ms") {
+		t.Errorf("result cause = %q, want the request timeout and its limit", last.Cause)
+	}
+}
